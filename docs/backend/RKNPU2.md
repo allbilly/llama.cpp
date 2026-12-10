@@ -126,15 +126,21 @@ base/graph, not a broken matmul path.
 | total `graph_compute` | **1179 ms** |
 
 Alex's backend under the same probe spends 1156 ms in `graph_compute`, a 2% difference.
-The total prefill is 183 vs 279 tok/s, so the missing time is outside the backend. A clean
-CPU-only build of this tree reads 49.2 / 3.96 tok/s; alex's CPU-only build reads
-95.8 / 4.39. The current base's host prefill path is the gap, not the matmul wrapper.
+The total prefill is 183 vs 279 tok/s, so the miss is outside the measured backend window.
+It is not the CPU baseline: a clean CPU-only build at 58 °C reads 89.5 / 12.85 tok/s,
+matching the 90.5 in the benchmark docs. An earlier 49 / 4 reading was a heat-soaked board
+and is discarded. It is also not the NPU clock or the matmul shapes, which match alex.
 
-This changes the fix priority. Do not spend more time on A/C caching or core-mask knobs.
+The remaining candidate is the CPU/NPU scheduling interleaving on this base. The aggregate
+timer includes warmup passes and does not isolate the measured pass, so treat the 2% as
+indicative, not a per-pass decomposition.
+
+Do not spend more time on A/C caching or core-mask knobs. The remaining levers are graph
+fusion or a direct-DRM submission path.
 
 ## Speed levers tested
 
-These were measured and rejected:
+These were measured and rejected (the gap is outside the matmul wrapper):
 
 - single context with `RKNN_NPU_CORE_0_1_2`: 117.15 / 6.51, worse than three contexts.
 - `-mcpu=native` on the backend: 183.45 / 13.80, inside noise.
@@ -143,20 +149,20 @@ These were measured and rejected:
 
 The remaining levers, in order:
 
-1. Fix the host/base prefill path. Current master's CPU-only prefill is roughly half of
-   alex's on the same board and model; that is the missing 35%, not the NPU wrapper.
+1. Fuse qkv and gate/up at the ggml graph level. It reduces CPU/NPU interleaving and
+   backend calls; this is the remaining in-tree lever.
 2. Port tinygrad's direct-DRM CNA task chain. `librknnrt`'s per-segment `rknn_matmul_run` is
    the structural cap; alex's 279 is the practical ceiling on this base.
-3. Fuse qkv and gate/up at the ggml graph level. It reduces backend calls, but the backend is
-   already within 2% of alex, so this is second-order for the total.
+3. Profile the scheduler's NPU/CPU copies per measured pass; the aggregate timer is not
+   enough to separate warmup from measured work.
 
 `SET_ROWS`/`GET_ROWS` would remove the `-nkvo` requirement, but alex with the same `-nkvo`
 still reads 279, so it is not the speed fix.
 
 ## Roadmap
 
-1. Fix the host/base prefill path; profile CPU attention and graph scheduling.
+1. Fuse qkv/gate-up at the graph level.
 2. Port the direct-DRM chained-submit path.
-3. Fuse qkv/gate-up at the graph level.
+3. Profile NPU/CPU copies per measured pass and remove redundant scheduler traffic.
 4. Add `SET_ROWS`/`GET_ROWS` so `-nkvo` is not required.
 5. Add an ops matrix (`docs/ops/RKNPU2.csv`) and CI build coverage.
