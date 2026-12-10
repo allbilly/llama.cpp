@@ -1,0 +1,115 @@
+# RKNPU2 backend for RK3588
+
+Status: experimental, MUL_MAT only.
+
+This backend accelerates `GGML_OP_MUL_MAT` on the RK3588 NPU through Rockchip's
+`librknnrt`. Attention, norms, RoPE, softmax, sampling and the KV cache stay on the CPU.
+That is the same division of labour as the tinygrad RK3588 linear-only path: the NPU is a
+matmul engine, not a full transformer accelerator.
+
+## Design reference
+
+The kernel/packing code is ported from the `ggml-rknpu2` backend in
+`alexinthesky/llama.cpp` (which descends from `invisiofficial/rk-llama.cpp`). The integration
+is new: optional in-tree backend, external runtime, no vendored binary or header.
+
+The reference for scope and validation is `~/pr/tinygrad`:
+
+- linears on NPU, everything else CPU
+- INT8 W8A8, per-row activation scales, per-channel weight scales
+- `llama-bench` and CPU-vs-NPU token checks as the acceptance surface
+
+The remaining performance gap is the submission architecture: tinygrad chains several CNA
+tasks per DRM submit, while this backend uses one `rknn_matmul_run` per N segment. That is a
+kernel-ABI limit of `librknnrt`, not a graph difference.
+
+## Build
+
+The Rockchip runtime is external. Point CMake at a directory containing
+`include/rknn_api.h`, `include/rknn_matmul_api.h` and `librknnrt.so`:
+
+```sh
+cmake -S . -B build-rknpu -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_RKNPU2=ON \
+  -DRKNPU2_RUNTIME_ROOT=/path/to/rknn/runtime
+cmake --build build-rknpu --target llama-bench llama-cli -j8
+```
+
+`RKNPU2_INCLUDE_DIR` and `RKNPU2_LIBRARY` can be set directly instead. Nothing proprietary
+is copied into the tree.
+
+## Run
+
+```sh
+LD_LIBRARY_PATH=$PWD/build-rknpu/bin \
+  ./build-rknpu/bin/llama-cli --list-devices
+#   RKNPU: Rockchip NPU
+
+LD_LIBRARY_PATH=$PWD/build-rknpu/bin \
+  taskset -c 4-7 ./build-rknpu/bin/llama-bench \
+    -m qwen2.5-1.5b-instruct-q8_0.gguf \
+    -p 128 -n 64 -r 1 -t 4 \
+    -dev RKNPU -ngl 99 -nkvo 1
+```
+
+`-nkvo` is required on current llama.cpp. The backend only supports `MUL_MAT`, and current
+master allocates the KV cache on the selected device by default. The KV cache write is
+`SET_ROWS`, which this backend does not implement, so the scheduler aborts on the
+pre-allocated cache view. `-nkvo` keeps the cache on the host, where the CPU attention path
+uses it. Pass `-nkvo 1` to `llama-bench` (or `-nkvo` to `llama-cli` / `llama-perplexity`).
+
+`llama-perplexity` and `llama-cli` also need `-fit off` on current master. The automatic
+memory-estimation path builds a probe graph before the unsupported ops are split out and
+asserts; `-fit off` avoids that probe. This is a tool-side limitation of the current base,
+not the matmul path. `llama-bench` does not use the probe and works without it.
+
+## Supported operations
+
+- `GGML_OP_MUL_MAT` with F32 activations and Q8_0/Q4_0/F16 weights
+- K aligned to 32, N aligned to the pipeline's 16/32/64
+- contiguous weights and activations
+- metadata ops (`NONE`, views, reshape, permute, transpose) are accepted so the scheduler can
+  place tensors
+
+Everything else returns `false` from `supports_op` and stays on the CPU.
+
+## Measured
+
+Orange Pi 5 / RK3588, 2026-12-10, llama.cpp `7de1119f`, model
+`qwen2.5-1.5b-instruct-q8_0.gguf` (sha256 `d7efb072...`), clocks CPU6 2256 MHz / NPU 1 GHz /
+DDR 2112 MHz, 71 °C:
+
+| test | prefill | decode |
+|---|---:|---:|
+| this backend, `-p 128 -n 64 -r 3`, median | 182.47 ± 0.25 tok/s | 13.69 ± 0.01 tok/s |
+| alex's `ggml-rknpu2` (older base) | 283.86 tok/s | 14.96 tok/s |
+| tinygrad `regress-qwen25-15b` | 432.3 tok/s | 17.63 tok/s |
+
+The NPU logs show the expected INT8 `128x1536` and `1x1536` matmuls, and `llama-bench`
+reports the `RKNPU` backend. The gap to alex is the upstream graph/submission difference on
+the newer base; the gap to tinygrad is the chained-submit architecture described above.
+
+Numerical check on the same checkpoint and the same 4 x 512-token sample:
+
+```text
+llama-perplexity ... -ngl 99 -dev RKNPU -nkvo -fit off -t 4 --chunks 4
+Final estimate: PPL = 13.6767 +/- 1.30883
+```
+
+Alex's `ggml-rknpu2` reads 13.8353 on the same sample. The small difference is the newer
+base/graph, not a broken matmul path.
+
+## Limitations
+
+- KV cache must stay on the CPU (`-nkvo`); the backend does not implement `SET_ROWS`.
+- No attention, flash-attention, norm or RoPE kernels; those remain CPU.
+- One model per process at a time; the NPU is single-owner.
+- The runtime is proprietary and supplied by the user; the backend intentionally does not
+  vendor it.
+
+## Roadmap
+
+1. Add `SET_ROWS`/`GET_ROWS` handling so `-nkvo` is not required.
+2. Batch multiple `MUL_MAT` segments per submit where `librknnrt` exposes a chainable call.
+3. Add an ops matrix (`docs/ops/RKNPU2.csv`) and CI build coverage.
