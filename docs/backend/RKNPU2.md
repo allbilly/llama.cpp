@@ -83,12 +83,17 @@ DDR 2112 MHz, 71 °C:
 | test | prefill | decode |
 |---|---:|---:|
 | this backend, `-p 128 -n 64 -r 3`, median | 182.47 ± 0.25 tok/s | 13.69 ± 0.01 tok/s |
-| alex's `ggml-rknpu2` (older base) | 283.86 tok/s | 14.96 tok/s |
+| alex's `ggml-rknpu2`, same `-nkvo 1` | 278.94 tok/s | 14.73 tok/s |
 | tinygrad `regress-qwen25-15b` | 432.3 tok/s | 17.63 tok/s |
 
-The NPU logs show the expected INT8 `128x1536` and `1x1536` matmuls, and `llama-bench`
-reports the `RKNPU` backend. The gap to alex is the upstream graph/submission difference on
-the newer base; the gap to tinygrad is the chained-submit architecture described above.
+The published alex row is 283.86 / 14.96 without `-nkvo`; with the same `-nkvo 1` this
+backend needs, it reads 278.94 / 14.73. This backend is therefore slower than both references:
+0.65x alex prefill and 0.93x decode; 0.42x tinygrad prefill and 0.78x decode.
+
+The NPU logs match alex shape for shape: 498 INT8 `128x1536`, 81 `128x8192`, 516 `1x1536`,
+87 `1x768`, 87 `1x8192`. The NPU work is the same, so the gap is host-side on the newer
+base: A preparation, C collection and CPU attention are slower, not missing matmuls. The gap
+to tinygrad also includes its chained direct-DRM submits.
 
 Numerical check on the same checkpoint and the same 4 x 512-token sample:
 
