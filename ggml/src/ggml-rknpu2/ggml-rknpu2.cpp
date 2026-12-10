@@ -12,7 +12,9 @@
 
 #include <omp.h>
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -25,6 +27,34 @@
 #include <limits>
 #include <sys/mman.h>
 #include <sstream>
+
+static std::atomic<uint64_t> g_rknpu_graph_us{0};
+static std::atomic<uint64_t> g_rknpu_graph_calls{0};
+static std::atomic<uint64_t> g_rknpu_a_us{0};
+static std::atomic<uint64_t> g_rknpu_c_us{0};
+static std::atomic<uint64_t> g_rknpu_run_us{0};
+
+static inline uint64_t rknpu_us_since(const std::chrono::steady_clock::time_point & t) {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t).count();
+}
+
+struct rknpu_graph_stats {
+    ~rknpu_graph_stats() {
+        if (std::getenv("RKNPU_MM_TIME") != nullptr) {
+            const uint64_t calls = g_rknpu_graph_calls.load();
+            const uint64_t us = g_rknpu_graph_us.load();
+            const uint64_t a = g_rknpu_a_us.load();
+            const uint64_t c = g_rknpu_c_us.load();
+            const uint64_t run = g_rknpu_run_us.load();
+            fprintf(stderr, "rknpu graph: calls=%llu total_ms=%.3f avg_ms=%.3f a_ms=%.3f c_ms=%.3f run_ms=%.3f rest_ms=%.3f\n",
+                    (unsigned long long) calls, us / 1000.0,
+                    calls ? (us / 1000.0) / calls : 0.0,
+                    a / 1000.0, c / 1000.0, run / 1000.0, (us - a - c - run) / 1000.0);
+        }
+    }
+};
+static rknpu_graph_stats g_rknpu_graph_stats;
 
 #define UNUSED(x) (void)(x)
 
@@ -466,6 +496,7 @@ static std::shared_ptr<rknn_tensor_mem> get_tensor_buffer(
 }
 
 static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph* cgraph) {
+    const auto rknpu_t0 = std::chrono::steady_clock::now();
     auto* backend_ctx = (ggml_backend_rknpu_context*)backend->context;
 
     // Getting the current device configuration once
@@ -636,6 +667,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ===========================================
             // ========== 2. Preparing A-matrix ==========
             // ===========================================
+            const auto t_a0 = std::chrono::steady_clock::now();
             std::vector<float> scales_A(M, 1.0f);
             {
                 auto cache_key = std::make_tuple(M_op, K_seg_op, (int)pipeline->npu_type_a, b_domain_id);
@@ -704,9 +736,12 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 RKNN_CHECK(rknn_mem_sync(matmul_ctxs[0]->ctx, mem_A_shared.get(), RKNN_MEMORY_SYNC_TO_DEVICE), "sync A TO_DEVICE");
             }
 
+            g_rknpu_a_us.fetch_add(rknpu_us_since(t_a0));
+
             // ===========================================
             // ========== 3. Preparing C-matrix ==========
             // ===========================================
+            const auto t_c0 = std::chrono::steady_clock::now();
             {
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     auto& matmul_ctx = matmul_ctxs[idx];
@@ -721,9 +756,12 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 }
             }
 
+            g_rknpu_c_us.fetch_add(rknpu_us_since(t_c0));
+
             // ==========================================
             // ========== 4. Running operation ==========
             // ==========================================
+            const auto t_run0 = std::chrono::steady_clock::now();
             {
                 // Each worker runs its segment then syncs its own result back, so the
                 // per-segment FROM_DEVICE syncs overlap instead of running serially.
@@ -736,6 +774,8 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_C_segments[idx].get(), RKNN_MEMORY_SYNC_FROM_DEVICE);
                 }
             }
+
+            g_rknpu_run_us.fetch_add(rknpu_us_since(t_run0));
 
             // ===========================================
             // ========== 5. Collecting results ==========
@@ -806,6 +846,11 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
         }
     }
+
+    g_rknpu_graph_us.fetch_add(
+        (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - rknpu_t0).count());
+    g_rknpu_graph_calls.fetch_add(1);
 
     return GGML_STATUS_SUCCESS;
 }

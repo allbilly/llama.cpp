@@ -113,31 +113,50 @@ base/graph, not a broken matmul path.
 - The runtime is proprietary and supplied by the user; the backend intentionally does not
   vendor it.
 
+## Where the time goes
+
+`RKNPU_MM_TIME=1 llama-bench -p 128 -n 0` on this backend:
+
+| stage | time |
+|---|---:|
+| A preparation | 116 ms |
+| C preparation | 9 ms |
+| NPU run | 461 ms |
+| collect + per-call rest | 592 ms |
+| total `graph_compute` | **1179 ms** |
+
+Alex's backend under the same probe spends 1156 ms in `graph_compute`, a 2% difference.
+The total prefill is 183 vs 279 tok/s, so the missing time is outside the backend. A clean
+CPU-only build of this tree reads 49.2 / 3.96 tok/s; alex's CPU-only build reads
+95.8 / 4.39. The current base's host prefill path is the gap, not the matmul wrapper.
+
+This changes the fix priority. Do not spend more time on A/C caching or core-mask knobs.
+
 ## Speed levers tested
 
-The gap is host-side, not NPU math. These were measured and rejected:
+These were measured and rejected:
 
 - single context with `RKNN_NPU_CORE_0_1_2`: 117.15 / 6.51, worse than three contexts.
 - `-mcpu=native` on the backend: 183.45 / 13.80, inside noise.
 - original ACCEL + no host buffer integration: 182.22 / 12.90, same.
 - A-quant cache for qkv/gate-up: 182.80 / 13.88, same; the scheduler splits per matmul, so the cache does not hit.
 
-The remaining levers:
+The remaining levers, in order:
 
-1. Fuse qkv and gate/up at the ggml graph level (one matmul, one A quantisation, one submit),
-   as tinygrad does.
-2. Profile per-`graph_compute` overhead and reduce scheduler splits. The NPU matmul shape
-   counts already match alex; the gap is calls and host work, not missing matmuls.
-3. Port tinygrad's direct-DRM CNA task chain. `librknnrt`'s per-segment `rknn_matmul_run` is
+1. Fix the host/base prefill path. Current master's CPU-only prefill is roughly half of
+   alex's on the same board and model; that is the missing 35%, not the NPU wrapper.
+2. Port tinygrad's direct-DRM CNA task chain. `librknnrt`'s per-segment `rknn_matmul_run` is
    the structural cap; alex's 279 is the practical ceiling on this base.
+3. Fuse qkv and gate/up at the ggml graph level. It reduces backend calls, but the backend is
+   already within 2% of alex, so this is second-order for the total.
 
 `SET_ROWS`/`GET_ROWS` would remove the `-nkvo` requirement, but alex with the same `-nkvo`
 still reads 279, so it is not the speed fix.
 
 ## Roadmap
 
-1. Fuse qkv/gate-up at the graph level.
-2. Profile and reduce per-`graph_compute` host overhead.
-3. Port the direct-DRM chained-submit path.
+1. Fix the host/base prefill path; profile CPU attention and graph scheduling.
+2. Port the direct-DRM chained-submit path.
+3. Fuse qkv/gate-up at the graph level.
 4. Add `SET_ROWS`/`GET_ROWS` so `-nkvo` is not required.
 5. Add an ops matrix (`docs/ops/RKNPU2.csv`) and CI build coverage.
