@@ -1,18 +1,18 @@
 # ggml-rknpu2
 
-RK3588 NPU backend for llama.cpp. It accelerates `MUL_MAT` only; attention, norms, RoPE,
-softmax, sampling and the KV cache stay on the CPU.
+Direct-DRM INT8 W8A8 NPU backend for Rockchip RK3588 in `llama.cpp` — zero proprietary
+dependencies (no `librknnrt.so` or `rknn_api.h` required).
 
-The Rockchip runtime is external. Build with:
+It accelerates `GGML_OP_MUL_MAT` (plus fused 1D bias `ADD` and fused `gate + up + SWIGLU -> down`
+FFN) directly through `/dev/dri/card*`, while attention, norms, RoPE, softmax, sampling, and
+the KV cache stay on the CPU.
+
+Build with:
 
 ```sh
-cmake -S . -B build-rknpu -DGGML_RKNPU2=ON \
-  -DRKNPU2_RUNTIME_ROOT=/path/to/rknn/runtime
+cmake -S . -B build-rknpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_RKNPU2=ON
+cmake --build build-rknpu --target llama-bench llama-completion -j8
 ```
 
-The runtime root must contain `include/rknn_api.h`, `include/rknn_matmul_api.h` and
-`librknnrt.so`. See [`docs/backend/RKNPU2.md`](../../docs/backend/RKNPU2.md) for the run
-command, `-nkvo` requirement, supported types and measured results.
-
-The matmul/packing code is derived from the `ggml-rknpu2` backend in
-`alexinthesky/llama.cpp` (MIT), which descends from `invisiofficial/rk-llama.cpp`.
+See [`docs/backend/RKNPU2.md`](../../docs/backend/RKNPU2.md) for architecture details, run
+commands, supported ops, and measured RK3588 benchmarks.
