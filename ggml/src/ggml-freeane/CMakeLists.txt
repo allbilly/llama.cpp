@@ -11,3 +11,7 @@ endif()
 
 ggml_add_backend_library(ggml-freeane ggml-freeane.cpp)
 target_link_libraries(ggml-freeane PRIVATE freeane::freeane)
+option(FREEANE_SUM_ROWS "Experimental SUM_ROWS via a padded linear projection" OFF)
+if(FREEANE_SUM_ROWS)
+    target_compile_definitions(ggml-freeane PRIVATE FREEANE_SUM_ROWS)
+endif()

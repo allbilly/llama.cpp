@@ -4,6 +4,8 @@
 
 #include <freeane.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -312,6 +314,68 @@ static ggml_status ggml_backend_freeane_compute_mul_mat(freeane_ctx * ctx, ggml_
     return GGML_STATUS_SUCCESS;
 }
 
+#ifdef FREEANE_SUM_ROWS
+// Experimental linear lowering. This exercises the MAC, not a native reduction.
+static bool supports_sum_rows(const ggml_tensor * op) {
+    const auto * a = op->src[0];
+    return a && a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           ggml_is_matrix(a) && ggml_is_matrix(op) && ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
+           a->ne[0] > 0 && a->ne[0] <= 4095 && a->ne[1] > 0 && a->ne[1] <= 512 &&
+           op->ne[0] == 1 && op->ne[1] == a->ne[1] &&
+           freeane_supported(192, std::max(192, (int(a->ne[0])+32) & ~31));
+}
+
+static ggml_status compute_sum_rows(freeane_ctx * ctx, ggml_tensor * op) {
+    if (!supports_sum_rows(op)) return GGML_STATUS_FAILED;
+    auto * a = op->src[0];
+    for (auto * t : {a, op}) {
+        auto buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (!t->data || (buf && !ggml_backend_buffer_is_host(buf))) return GGML_STATUS_FAILED;
+    }
+    const int m = int(a->ne[1]), k = int(a->ne[0]), pitch = std::max(192, (k+32) & ~31);
+    try {
+        // Four base-64 digits retain 24 bits. Every partial has magnitude
+        // <= 32*63, exactly representable at the binary16 output port.
+        constexpr int digits = 4, chunk = 32;
+        std::vector<float> x(m*digits*pitch), y(m*digits*192);
+        std::vector<int> exponent(m);
+        std::vector<uint16_t> w(192*pitch);
+        for (int i=0; i<m; ++i) {
+            const float * src = static_cast<const float *>(a->data)+i*k;
+            float peak = 0;
+            for (int j=0; j<k; ++j) {
+                if (!std::isfinite(src[j])) return GGML_STATUS_FAILED;
+                peak = std::max(peak, std::abs(src[j]));
+            }
+            std::frexp(peak, &exponent[i]);
+            for (int j=0; j<k; ++j) {
+                int value = int(std::ldexp(src[j], 24-exponent[i]));
+                for (int d=0; d<digits; ++d) {
+                    x[(i*digits+d)*pitch+j] = float(value%64);
+                    value /= 64;
+                }
+            }
+        }
+        for (int j=0; j<k; ++j) w[(j/chunk)*pitch+j] = 0x3c00;
+        // Set the scaling bound to 64 on an unused zero input.
+        w[191*pitch+k] = ggml_fp32_to_fp16(64.f);
+        weight_ptr plan(freeane_prepare(ctx->dev.get(), 192, pitch, w.data()), freeane_weight_free);
+        if (!plan || !freeane_run(plan.get(), m*digits, x.data(), y.data())) return GGML_STATUS_FAILED;
+        for (int i=0; i<m; ++i) {
+            double sum = 0;
+            for (int d=digits-1; d>=0; --d) {
+                sum *= 64;
+                for (int j=0; j<k; j+=chunk) sum += y[(i*digits+d)*192+j/chunk];
+            }
+            static_cast<float *>(op->data)[i] = float(std::ldexp(sum, exponent[i]-24));
+        }
+        return GGML_STATUS_SUCCESS;
+    } catch (const std::bad_alloc &) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+}
+#endif
+
 static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<freeane_ctx *>(backend->context);
     for (int i = 0; i < graph->n_nodes; ++i) {
@@ -326,6 +390,13 @@ static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, gg
             case GGML_OP_TRANSPOSE:
             case GGML_OP_PERMUTE:
                 continue;
+#ifdef FREEANE_SUM_ROWS
+            case GGML_OP_SUM_ROWS: {
+                const auto status = compute_sum_rows(ctx, op);
+                if (status != GGML_STATUS_SUCCESS) return status;
+                break;
+            }
+#endif
             case GGML_OP_MUL_MAT: {
                 const ggml_status status = ggml_backend_freeane_compute_mul_mat(ctx, op);
                 if (status != GGML_STATUS_SUCCESS) {
@@ -429,6 +500,10 @@ static bool ggml_backend_freeane_device_supports_op(ggml_backend_dev_t, const gg
         case GGML_OP_TRANSPOSE:
         case GGML_OP_PERMUTE:
             return true;
+#ifdef FREEANE_SUM_ROWS
+        case GGML_OP_SUM_ROWS:
+            return supports_sum_rows(op);
+#endif
         case GGML_OP_MUL_MAT:
             return freeane_supports_mul_mat(op);
         default:
