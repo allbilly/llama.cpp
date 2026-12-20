@@ -86,7 +86,7 @@ struct freeane_ctx {
     std::mutex mu;
     // Combined weight plans for fused adjacent MUL_MAT nodes, keyed by the
     // member weight pointers. Model weights are static for an inference run.
-    std::map<std::vector<const void *>, freeane_weight *> fused;
+    std::map<std::vector<std::pair<const void *, int>>, freeane_weight *> fused;
     std::vector<float> scratch;
     ~freeane_ctx() {
         for (auto & entry : fused) freeane_weight_free(entry.second);
@@ -352,17 +352,18 @@ static ggml_status ggml_backend_freeane_compute_mul_mat(freeane_ctx * ctx, ggml_
 static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph, int index, std::vector<char> & done) {
     std::vector<ggml_tensor *> group { graph->nodes[index] };
     const ggml_tensor * first = group[0];
-    if (first->op != GGML_OP_MUL_MAT || !freeane_supports_mul_mat(first)) return 0;
+    if (first->op != GGML_OP_MUL_MAT || !freeane_supports_mul_mat(first) ||
+            !ggml_is_contiguous(first->src[0]) || !ggml_get_type_traits(first->src[0]->type)->to_float) return 0;
     const ggml_tensor * a = first->src[1];
     std::vector<int> members { index };
-    for (int j = index + 1; j < graph->n_nodes && group.size() < 3; ++j) {
+    for (int j = index + 1; j < graph->n_nodes && group.size() < 8; ++j) {
         ggml_tensor * next = graph->nodes[j];
         bool protected_write = next->data == a->data;
         for (const ggml_tensor * g : group) protected_write = protected_write || next->data == g->src[0]->data;
         if (protected_write) break;
         if (done[j] || ggml_is_empty(next) || !(next->flags & GGML_TENSOR_FLAG_COMPUTE) || next->op != GGML_OP_MUL_MAT ||
                 !freeane_supports_mul_mat(next) || next->src[1] != a ||
-                next->src[0]->type != GGML_TYPE_F16 || !ggml_is_contiguous(next->src[0])) continue;
+                !ggml_is_contiguous(next->src[0]) || !ggml_get_type_traits(next->src[0]->type)->to_float) continue;
         group.push_back(next);
         members.push_back(j);
     }
@@ -373,17 +374,26 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
     if (!freeane_supported(total, k)) return 0;
 
     std::lock_guard<std::mutex> lock(ctx->mu);
-    std::vector<const void *> key;
-    for (const ggml_tensor * g : group) key.push_back(g->src[0]->data);
+    std::vector<std::pair<const void *, int>> key;
+    for (const ggml_tensor * g : group) key.emplace_back(g->src[0]->data, int(g->src[0]->type));
     freeane_weight * & plan = ctx->fused[key];
     if (!plan) {
         std::vector<uint16_t> combined(size_t(total) * k);
+        std::vector<float> row(k);
         int offset = 0;
         for (const ggml_tensor * g : group) {
             const ggml_tensor * w = g->src[0];
-            for (int64_t c = 0; c < w->ne[1]; ++c)
-                std::memcpy(combined.data() + size_t(offset + c) * k,
-                            static_cast<const char *>(w->data) + c * w->nb[1], size_t(k) * 2);
+            if (w->type == GGML_TYPE_F16) {
+                for (int64_t c = 0; c < w->ne[1]; ++c)
+                    std::memcpy(combined.data() + size_t(offset + c) * k,
+                                static_cast<const char *>(w->data) + c * w->nb[1], size_t(k) * 2);
+            } else {
+                auto to_float = ggml_get_type_traits(w->type)->to_float;
+                for (int64_t c = 0; c < w->ne[1]; ++c) {
+                    to_float(static_cast<const char *>(w->data) + c * w->nb[1], row.data(), k);
+                    ggml_fp32_to_fp16_row(row.data(), reinterpret_cast<ggml_fp16_t *>(combined.data() + size_t(offset + c) * k), k);
+                }
+            }
             offset += int(w->ne[1]);
         }
         plan = freeane_prepare(ctx->dev.get(), total, k, combined.data());
