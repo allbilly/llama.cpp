@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -82,6 +83,14 @@ struct freeane_buf_ctx {
 
 struct freeane_ctx {
     std::shared_ptr<freeane_device> dev;
+    std::mutex mu;
+    // Combined weight plans for fused adjacent MUL_MAT nodes, keyed by the
+    // member weight pointers. Model weights are static for an inference run.
+    std::map<std::vector<const void *>, freeane_weight *> fused;
+    std::vector<float> scratch;
+    ~freeane_ctx() {
+        for (auto & entry : fused) freeane_weight_free(entry.second);
+    }
 };
 
 // buffer_from_host_ptr also accepts writable memory. Only skip snapshots for a
@@ -335,11 +344,71 @@ static ggml_status ggml_backend_freeane_compute_mul_mat(freeane_ctx * ctx, ggml_
     return GGML_STATUS_SUCCESS;
 }
 
+// One dispatch for MUL_MAT nodes that share the activation: their weights are
+// concatenated along the output columns and the result is split back. Nodes
+// between members are allowed as long as they do not produce the shared
+// activation or a member weight; members are marked done. Returns the member
+// count, or 0.
+static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph, int index, std::vector<char> & done) {
+    std::vector<ggml_tensor *> group { graph->nodes[index] };
+    const ggml_tensor * first = group[0];
+    if (first->op != GGML_OP_MUL_MAT || !freeane_supports_mul_mat(first)) return 0;
+    const ggml_tensor * a = first->src[1];
+    std::vector<int> members { index };
+    for (int j = index + 1; j < graph->n_nodes && group.size() < 3; ++j) {
+        ggml_tensor * next = graph->nodes[j];
+        bool protected_write = next->data == a->data;
+        for (const ggml_tensor * g : group) protected_write = protected_write || next->data == g->src[0]->data;
+        if (protected_write) break;
+        if (done[j] || ggml_is_empty(next) || !(next->flags & GGML_TENSOR_FLAG_COMPUTE) || next->op != GGML_OP_MUL_MAT ||
+                !freeane_supports_mul_mat(next) || next->src[1] != a ||
+                next->src[0]->type != GGML_TYPE_F16 || !ggml_is_contiguous(next->src[0])) continue;
+        group.push_back(next);
+        members.push_back(j);
+    }
+    if (group.size() < 2) return 0;
+    const int k = int(a->ne[0]), m = int(a->ne[1]);
+    int total = 0;
+    for (const ggml_tensor * g : group) total += int(g->src[0]->ne[1]);
+    if (!freeane_supported(total, k)) return 0;
+
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    std::vector<const void *> key;
+    for (const ggml_tensor * g : group) key.push_back(g->src[0]->data);
+    freeane_weight * & plan = ctx->fused[key];
+    if (!plan) {
+        std::vector<uint16_t> combined(size_t(total) * k);
+        int offset = 0;
+        for (const ggml_tensor * g : group) {
+            const ggml_tensor * w = g->src[0];
+            for (int64_t c = 0; c < w->ne[1]; ++c)
+                std::memcpy(combined.data() + size_t(offset + c) * k,
+                            static_cast<const char *>(w->data) + c * w->nb[1], size_t(k) * 2);
+            offset += int(w->ne[1]);
+        }
+        plan = freeane_prepare(ctx->dev.get(), total, k, combined.data());
+        if (!plan) { ctx->fused.erase(key); return 0; }
+    }
+    ctx->scratch.resize(size_t(m) * total);
+    if (!freeane_run(plan, m, static_cast<const float *>(a->data), ctx->scratch.data())) return 0;
+    int offset = 0;
+    for (ggml_tensor * g : group) {
+        const int n = int(g->src[0]->ne[1]);
+        for (int r = 0; r < m; ++r)
+            std::memcpy(static_cast<float *>(g->data) + size_t(r) * n,
+                        ctx->scratch.data() + size_t(r) * total + offset, size_t(n) * sizeof(float));
+        offset += n;
+    }
+    for (int member : members) done[member] = 1;
+    return int(group.size());
+}
+
 static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<freeane_ctx *>(backend->context);
+    std::vector<char> done(graph->n_nodes, 0);
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * op = graph->nodes[i];
-        if (ggml_is_empty(op) || !(op->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        if (done[i] || ggml_is_empty(op) || !(op->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             continue;
         }
         switch (op->op) {
@@ -350,6 +419,9 @@ static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, gg
             case GGML_OP_PERMUTE:
                 continue;
             case GGML_OP_MUL_MAT: {
+                if (ggml_backend_freeane_try_fused(ctx, graph, i, done)) {
+                    break;
+                }
                 const ggml_status status = ggml_backend_freeane_compute_mul_mat(ctx, op);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -424,7 +496,7 @@ static void ggml_backend_freeane_device_get_props(ggml_backend_dev_t dev, ggml_b
 static ggml_backend_t ggml_backend_freeane_device_init_backend(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x87, 0x39, 0x1c, 0x97, 0x4d, 0x23, 0x48, 0x20, 0x81, 0x6e, 0x6b, 0xec, 0x86, 0xa2, 0x70, 0x50 };
     auto device = acquire_device();
-    auto * ctx = device ? new (std::nothrow) freeane_ctx { std::move(device) } : nullptr;
+    auto * ctx = device ? new (std::nothrow) freeane_ctx { std::move(device), {}, {}, {} } : nullptr;
     if (!ctx) {
         return nullptr;
     }
