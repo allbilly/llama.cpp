@@ -543,7 +543,14 @@ static bool ggml_backend_freeane_device_supports_op(ggml_backend_dev_t, const gg
         case GGML_OP_PERMUTE:
             return true;
         case GGML_OP_MUL_MAT:
-            return freeane_supports_mul_mat(op);
+            if (!freeane_supports_mul_mat(op)) {
+                return false;
+            }
+#ifdef FREEANE_HAS_MATMUL_POLICY
+            return freeane_prefers_matmul(int(op->ne[1]), int(op->ne[0]), int(op->src[0]->ne[0]));
+#else
+            return true;
+#endif
         default:
             return false;
     }

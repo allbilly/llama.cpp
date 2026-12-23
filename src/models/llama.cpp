@@ -1,4 +1,5 @@
 #include "models.h"
+#include <cstdlib>
 
 void llama_model_llama::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_vocab = 0;
@@ -139,6 +140,14 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
             // compute Q and K and RoPE them
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
+
+            // Let FreeANE group all three projections before RoPE splits the graph.
+            if (!embed && n_tokens == 1 && cur->ne[0] == 576 &&
+                    std::getenv("LLAMA_FREEANE_DECODE_QKV")) {
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+            }
 
             Qcur = build_rope(Qcur, inp_pos, il);
             Kcur = build_rope(Kcur, inp_pos, il);

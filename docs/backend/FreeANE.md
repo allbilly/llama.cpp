@@ -14,7 +14,7 @@ Metal for this test to isolate ANE offload. Run the FreeANE hardware test first.
 cd ~/llama.cpp
 cmake -S . -B build-ane -DGGML_FREEANE=ON -DGGML_METAL=OFF -DCMAKE_PREFIX_PATH="$HOME/.local" -DCMAKE_BUILD_TYPE=Release
 cmake --build build-ane -j4 --target llama-simple test-backend-ops
-build-ane/bin/test-backend-ops test -b FreeANE -o MUL_MAT
+FREEANE_FORCE_MATMUL=1 build-ane/bin/test-backend-ops test -b FreeANE -o MUL_MAT
 build-ane/bin/llama-simple -m ~/.cache/freeane/models/SmolLM2-135M-Instruct-F16.gguf -n 8 Hello
 ```
 
@@ -29,7 +29,7 @@ The driver must expose `/dev/accel/accel0`.
 cd ~/llama.cpp
 cmake -S . -B build-ane -DGGML_FREEANE=ON -DCMAKE_PREFIX_PATH="$HOME/.local" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=ON
 cmake --build build-ane -j4 --target llama-simple llama-cli llama-bench test-backend-ops
-taskset -c 4-7 build-ane/bin/test-backend-ops test -b FreeANE -o MUL_MAT
+FREEANE_FORCE_MATMUL=1 taskset -c 4-7 build-ane/bin/test-backend-ops test -b FreeANE -o MUL_MAT
 taskset -c 4-7 build-ane/bin/llama-simple -m ~/.cache/ane-models/Qwen3.5-0.8B-Q8_0.gguf -n 8 \
   'The history of the printing press begins with movable type in East Asia. By the fifteenth century, metal type and oil-based ink made books cheap enough for ordinary'
 ```
@@ -42,12 +42,21 @@ FreeANE supports contiguous, 2D, unscaled default-precision `MUL_MAT` with F32
 activations and output. Operations marked `GGML_HINT_SRC0_IS_HADAMARD` stay on CPU.
 F16 weights and Q8_0 weights expanded to F16 are prepared
 on first use. Model buffers cache plans. Keep read-only mapped files unchanged.
-For `[M,K]` inputs and `[N,K]` weights, M is 1..512, N is 192..16384 and K is
-192..4096. N and K must be multiples of 32. Other operations stay on CPU.
+For `[M,K]` inputs and `[N,K]` weights, M is 1..512. FreeANE checks N and K
+and handles edge padding. Other operations stay on CPU.
 Plan preparation increases startup time and memory use. FP16 rounding can change generation.
 
-On the M1 the example above produced 1,200 device submissions and matched all eight
-CPU greedy tokens: `1208 310 1301 13 561 26257 314 279`.
+When built with a runtime exposing `freeane_prefers_matmul`, GGML leaves
+single-row operations on CPU by default. `FREEANE_FORCE_MATMUL=cpu` selects
+that policy explicitly. Use `FREEANE_FORCE_MATMUL=1` to include single rows
+in hardware tests and benchmarks. Earlier runtimes always offer supported
+single rows to ANE. Set the environment before starting the process.
+
+For a forced single-token SmolLM2-135M run, try `-t 1` with
+`LLAMA_FREEANE_DECODE_QKV=1`. This optional graph ordering groups Q, K and V
+before RoPE on 576-wide Llama decode. Leave the variable unset for baseline
+ordering. Verify submissions using `llama-bench -v -p 0 -n 128` in a fresh
+process; counts include warmup and can be repeated by multiple contexts.
 
 ## SmolLM2 smoke test
 
