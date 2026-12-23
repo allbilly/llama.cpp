@@ -22,6 +22,15 @@
 #include <new>
 #include <unordered_map>
 #include <vector>
+#if defined(__linux__) && defined(__aarch64__)
+#include <arm_neon.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <thread>
+#include <system_error>
+#endif
 
 namespace {
 
@@ -81,9 +90,101 @@ struct freeane_buf_ctx {
     }
 };
 
+#if defined(__linux__) && defined(__aarch64__)
+// Decode only. ANE computes the prefix, host workers compute disjoint
+// output rows directly from the original contiguous F16 weights.
+struct split_decode {
+    std::mutex dispatch;
+    uint64_t completed = 0;
+    std::mutex mu;
+    std::condition_variable ready, finished;
+    std::vector<std::thread> threads;
+    bool stop = false;
+    std::atomic<unsigned> generation{0};
+    std::atomic<bool> invalid{false};
+    int pending = 0, n = 0, k = 0;
+    const float * x = nullptr;
+    const uint16_t * w = nullptr;
+    float * y = nullptr;
+    static int host_rows(int m, int n, int k) {
+        if (m != 1 || (k != 576 && k != 1536) || n < 512) return 0;
+        const char * mode = std::getenv("LLAMA_FREEANE_SPLIT");
+        if (!mode) return 0;
+        if (std::strcmp(mode, "auto")) return 0;
+        const int percent = n <= 960 ? 70 : n > 4096 ? 40 : 50;
+        return int(int64_t(n) * percent / 100 / 32 * 32);
+    }
+
+    void worker(int id) {
+        unsigned seen = 0;
+        std::unique_lock<std::mutex> lock(mu);
+        for (;;) {
+            ready.wait(lock, [&] { return stop || seen != generation; });
+            if (stop) return;
+            seen = generation;
+            lock.unlock();
+            for (int i = id * n / 3; i < (id + 1) * n / 3; ++i) {
+                const uint16_t * row = w + size_t(i) * k;
+                float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
+                for (int j = 0; j < k; j += 16) {
+                    const auto lo = vreinterpretq_f16_u16(vld1q_u16(row + j));
+                    const auto hi = vreinterpretq_f16_u16(vld1q_u16(row + j + 8));
+                    a = vfmaq_f32(a, vcvt_f32_f16(vget_low_f16(lo)), vld1q_f32(x + j));
+                    b = vfmaq_f32(b, vcvt_high_f32_f16(lo), vld1q_f32(x + j + 4));
+                    c = vfmaq_f32(c, vcvt_f32_f16(vget_low_f16(hi)), vld1q_f32(x + j + 8));
+                    d = vfmaq_f32(d, vcvt_high_f32_f16(hi), vld1q_f32(x + j + 12));
+                }
+                y[i] = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+                if (!std::isfinite(y[i])) invalid.store(true, std::memory_order_relaxed);
+            }
+            lock.lock();
+            if (!--pending) finished.notify_one();
+            lock.unlock();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+            while (generation.load(std::memory_order_acquire) == seen &&
+                   std::chrono::steady_clock::now() < until) {
+                __asm__ volatile("yield");
+            }
+            lock.lock();
+        }
+    }
+    ~split_decode() {
+        { std::lock_guard<std::mutex> lock(mu); stop = true; }
+        ready.notify_all();
+        for (auto & t : threads) t.join();
+    }
+    bool run(const freeane_weight * plan, const float * input, float * output,
+             const uint16_t * tail, int prefix, int rows, int cols) {
+        std::lock_guard<std::mutex> serial(dispatch);
+        try {
+            while (threads.size() < 3) threads.emplace_back(&split_decode::worker, this, int(threads.size()));
+        } catch (const std::system_error &) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(mu);
+        n = rows; k = cols; x = input; y = output + prefix; w = tail;
+        pending = 3;
+        invalid = false;
+        ++generation;
+        lock.unlock();
+        ready.notify_all();
+        const bool ok = freeane_run(plan, 1, input, output);
+        lock.lock();
+        finished.wait(lock, [&] { return !pending; });
+        if (!ok || invalid) return false;
+        ++completed;
+        return true;
+    }
+};
+#endif
+
 struct freeane_ctx {
+    explicit freeane_ctx(std::shared_ptr<freeane_device> device) : dev(std::move(device)) {}
     std::shared_ptr<freeane_device> dev;
     std::mutex mu;
+#if defined(__linux__) && defined(__aarch64__)
+    split_decode split;
+#endif
     // Combined weight plans for fused adjacent MUL_MAT nodes, keyed by the
     // member weight pointers. Model weights are static for an inference run.
     std::map<std::vector<std::pair<const void *, int>>, freeane_weight *> fused;
@@ -329,6 +430,17 @@ static ggml_status ggml_backend_freeane_compute_mul_mat(freeane_ctx * ctx, ggml_
                 ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             auto * c = static_cast<freeane_buf_ctx *>(buf->context);
             weight_lock = std::unique_lock<std::mutex>(c->mu);
+#if defined(__linux__) && defined(__aarch64__)
+            const int host = split_decode::host_rows(a->ne[1], w->ne[1], w->ne[0]);
+            if (host && w->type == GGML_TYPE_F16 && ggml_is_contiguous(w)) {
+                ggml_tensor prefix = *w;
+                prefix.ne[1] -= host;
+                pw = find_or_prepare_weight(c, &prefix);
+                const auto * tail = static_cast<const uint16_t *>(w->data) + prefix.ne[1] * w->ne[0];
+                return pw && ctx->split.run(pw, static_cast<const float *>(a->data), static_cast<float *>(op->data),
+                                            tail, prefix.ne[1], host, w->ne[0]) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+            }
+#endif
             pw = find_or_prepare_weight(c, w);
         } else {
             temporary.reset(prepare_weight(dev, w));
@@ -381,9 +493,25 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
 #endif
     if (!freeane_supported(total, k)) return 0;
 
+#if defined(__linux__) && defined(__aarch64__)
+    // Put the widest projection last so the CPU tail fits in one tensor.
+    if (split_decode::host_rows(m, total, k)) {
+        for (auto & g : group) {
+            if (g->src[0]->ne[1] > group.back()->src[0]->ne[1]) std::swap(g, group.back());
+        }
+    }
+#endif
     std::lock_guard<std::mutex> lock(ctx->mu);
     std::vector<std::pair<const void *, int>> key;
     for (const ggml_tensor * g : group) key.emplace_back(g->src[0]->data, int(g->src[0]->type));
+    int host = 0;
+#if defined(__linux__) && defined(__aarch64__)
+    const ggml_tensor * last = group.back()->src[0];
+    if (last->type == GGML_TYPE_F16) {
+        host = std::min(split_decode::host_rows(m, total, k), int(last->ne[1]));
+        if (host) key.emplace_back(nullptr, host);
+    }
+#endif
     freeane_weight * & plan = ctx->fused[key];
     if (!plan) {
         std::vector<uint16_t> combined(size_t(total) * k);
@@ -404,10 +532,17 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
             }
             offset += int(w->ne[1]);
         }
-        plan = freeane_prepare(ctx->dev.get(), total, k, combined.data());
+        plan = freeane_prepare(ctx->dev.get(), total - host, k, combined.data());
         if (!plan) { ctx->fused.erase(key); return 0; }
     }
     ctx->scratch.resize(size_t(m) * total);
+#if defined(__linux__) && defined(__aarch64__)
+    if (host) {
+        const auto * tail = static_cast<const uint16_t *>(last->data) + (last->ne[1] - host) * k;
+        if (!ctx->split.run(plan, static_cast<const float *>(a->data), ctx->scratch.data(), tail,
+                            total - host, host, k)) return 0;
+    } else
+#endif
     if (!freeane_run(plan, m, static_cast<const float *>(a->data), ctx->scratch.data())) return 0;
     int offset = 0;
     for (ggml_tensor * g : group) {
@@ -461,6 +596,9 @@ static const char * ggml_backend_freeane_get_name(ggml_backend_t) {
 static void ggml_backend_freeane_free(ggml_backend_t backend) {
     auto * ctx = static_cast<freeane_ctx *>(backend->context);
     GGML_LOG_INFO("FreeANE: %" PRIu64 " device submissions\n", freeane_submissions(ctx->dev.get()));
+#if defined(__linux__) && defined(__aarch64__)
+    if (ctx->split.completed) GGML_LOG_INFO("FreeANE: %" PRIu64 " split projections\n", ctx->split.completed);
+#endif
     delete ctx;
     delete backend;
 }
@@ -514,7 +652,7 @@ static void ggml_backend_freeane_device_get_props(ggml_backend_dev_t dev, ggml_b
 static ggml_backend_t ggml_backend_freeane_device_init_backend(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x87, 0x39, 0x1c, 0x97, 0x4d, 0x23, 0x48, 0x20, 0x81, 0x6e, 0x6b, 0xec, 0x86, 0xa2, 0x70, 0x50 };
     auto device = acquire_device();
-    auto * ctx = device ? new (std::nothrow) freeane_ctx { std::move(device), {}, {}, {} } : nullptr;
+    auto * ctx = device ? new (std::nothrow) freeane_ctx(std::move(device)) : nullptr;
     if (!ctx) {
         return nullptr;
     }

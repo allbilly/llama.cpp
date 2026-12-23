@@ -73,6 +73,15 @@ taskset -c 4-7 build-ane/bin/llama-bench -m "$model" -dev FreeANE -ngl 99 -fa 1 
 With this model and the same 32-token `llama-simple` prompt above, the M1
 submitted 1,680 batches and matched CPU tokens `701 288 1012 30 198 198 504 808`.
 
+On Linux arm64 `LLAMA_FREEANE_SPLIT=auto` enables experimental concurrent
+decode for eligible F16 projections with K=576 or 1536 and N≥512. Use
+`FREEANE_FORCE_MATMUL=1 LLAMA_FREEANE_DECODE_QKV=1 OMP_WAIT_POLICY=PASSIVE`
+and `-t 1` on four performance cores. Three additional CPU workers compute
+the tail with FP32 accumulation while ANE computes the prefix. Check the
+`split projections` and `device submissions` counters with `-v`. Unset
+`LLAMA_FREEANE_SPLIT` to benchmark whole projections on ANE. Rounding
+can differ from both CPU and ANE execution.
+
 Observed `llama-bench` results in tokens/s on this shared M1 host, with warmup
 and the flags above. One-minute load was 3.06 before the CLI smoke and 2.51
 after the benchmark. The NAND sensor read 55.4 and 54.4 C respectively;
