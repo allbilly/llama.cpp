@@ -9330,7 +9330,30 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             bool has_neg_inf = false;
 
             // skip the tile entirely if all the masks are -inf
-            if (mask) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            // Common causal mask: skip fully masked tiles, bypass zero tiles.
+            bool zero_mask = false;
+            if (mask && !bias && slope == 1.0f && kv_tile == KV_TILE_SZ && KV_TILE_SZ % 8 == 0) {
+                uint16x8_t any = vdupq_n_u16(0);
+                uint16x8_t all = vdupq_n_u16(0xffff);
+                for (int tq = 0; tq < tile_rows; ++tq) {
+                    const ggml_fp16_t * row = (const ggml_fp16_t *) ((const char *) mask->data +
+                        (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    for (int tk = 0; tk < KV_TILE_SZ; tk += 8) {
+                        const uint16x8_t v = vld1q_u16(row + ic + tk);
+                        any = vorrq_u16(any, v);
+                        all = vandq_u16(all, v);
+                    }
+                }
+                if (vmaxvq_u16(any) == 0xfc00 && vminvq_u16(all) == 0xfc00) {
+                    continue;
+                }
+                zero_mask = vmaxvq_u16(any) == 0;
+            }
+#else
+            constexpr bool zero_mask = false;
+#endif
+            if (mask && !zero_mask) {
                 bool can_skip = true;
                 has_neg_inf = (kv_tile < KV_TILE_SZ);
                 for (int tq = 0; tq < tile_rows; tq++) {
@@ -9363,7 +9386,30 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
-            for (int tk = 0; tk < kv_tile; tk++) {
+            int tk_start = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (k_type == GGML_TYPE_F16 && DK % 4 == 0) {
+                for (; tk_start + 4 <= kv_tile; tk_start += 4) {
+                    const ggml_fp16_t * rows[4];
+                    for (int j = 0; j < 4; ++j) {
+                        rows[j] = (const ggml_fp16_t *) ((const char *) k->data +
+                            kv_row(ic + tk_start + j)*nbk1 + ik2*nbk2 + ik3*nbk3);
+                    }
+                    for (int64_t dk = 0; dk < DK; dk += 4) {
+                        const uint16x4x2_t a = vtrn_u16(vld1_u16(rows[0]+dk), vld1_u16(rows[1]+dk));
+                        const uint16x4x2_t b = vtrn_u16(vld1_u16(rows[2]+dk), vld1_u16(rows[3]+dk));
+                        for (int j = 0; j < 2; ++j) {
+                            const uint32x2x2_t c = vtrn_u32(vreinterpret_u32_u16(a.val[j]), vreinterpret_u32_u16(b.val[j]));
+                            for (int l = 0; l < 2; ++l) {
+                                vst1q_f32(K_f32 + (dk + j + 2*l)*KV_TILE_SZ + tk_start,
+                                    vcvt_f32_f16(vreinterpret_f16_u32(c.val[l])));
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            for (int tk = tk_start; tk < kv_tile; tk++) {
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (k_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
@@ -9400,7 +9446,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            if (mask) {
+            if (mask && !zero_mask) {
                 const int n_kq = tile_rows * KV_TILE_SZ;
                 if (has_neg_inf) {
                     for (int i = 0; i < n_kq; i++) {
@@ -9417,7 +9463,21 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 float * kq_row = KQ + tq * KV_TILE_SZ;
 
                 float tile_max;
-                ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                if (KV_TILE_SZ % 4 == 0) {
+                    float32x4_t mx = vdupq_n_f32(-INFINITY);
+                    for (int tk = 0; tk < KV_TILE_SZ; tk += 4) {
+                        mx = vmaxq_f32(mx, vld1q_f32(kq_row + tk));
+                    }
+                    tile_max = vmaxvq_f32(mx);
+                    if (std::isnan(tile_max)) {
+                        ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+                    }
+                } else
+#endif
+                {
+                    ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+                }
 
                 if (tile_max == -INFINITY) {
                     skip[tq] = true;

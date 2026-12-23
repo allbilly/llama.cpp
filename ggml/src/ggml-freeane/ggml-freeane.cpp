@@ -371,6 +371,14 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
     const int k = int(a->ne[0]), m = int(a->ne[1]);
     int total = 0;
     for (const ggml_tensor * g : group) total += int(g->src[0]->ne[1]);
+#if defined(__linux__) && defined(__aarch64__)
+    // Large equal FFN halves already fill independent KernelDMA slices.
+    // Keep the smaller shared-input projections fused and leave decode alone.
+    if (m >= 512 && group.size() == 2 && k == 576 &&
+            group[0]->src[0]->ne[1] == 1536 && group[1]->src[0]->ne[1] == 1536) {
+        return 0;
+    }
+#endif
     if (!freeane_supported(total, k)) return 0;
 
     std::lock_guard<std::mutex> lock(ctx->mu);
