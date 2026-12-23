@@ -11,6 +11,8 @@
 #endif
 
 #include <cinttypes>
+#include <cmath>
+#include <tuple>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +57,8 @@ struct freeane_buf_ctx {
     bool read_only;
     std::mutex mu;
     std::unordered_map<const void *, entry> weights;
+    using block_key = std::tuple<const void *, const void *, const void *, int, int, int>;
+    std::map<block_key, freeane_weight *> blocks;
 
     ~freeane_buf_ctx() {
         invalidate();
@@ -64,6 +68,8 @@ struct freeane_buf_ctx {
     }
 
     void invalidate(const void * ptr = nullptr, size_t len = 0) {
+        for (auto & block : blocks) freeane_weight_free(block.second);
+        blocks.clear();
         if (ptr && len == 0) {
             return;
         }
@@ -208,7 +214,7 @@ ggml_backend_buffer_t make_buffer(ggml_backend_buffer_type_t buft, void * base, 
         return nullptr;
     }
     const bool read_only = !owns_mem && is_read_only_mapping(base, size);
-    auto * ctx = new (std::nothrow) freeane_buf_ctx { std::move(dev), base, size, owns_mem, read_only, {}, {} };
+    auto * ctx = new (std::nothrow) freeane_buf_ctx { std::move(dev), base, size, owns_mem, read_only, {}, {}, {} };
     if (!ctx) {
         if (owns_mem) {
             ggml_aligned_free(base, size ? size : 1);
@@ -413,6 +419,58 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
     return int(group.size());
 }
 
+#ifdef __APPLE__
+static bool split_swiglu(const ggml_tensor * op) {
+    const auto * g = op->src[0];
+    const auto * u = op->src[1];
+    return op->op == GGML_OP_GLU && ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
+           !ggml_get_op_params_i32(op, 1) && g && u && op->type == GGML_TYPE_F32 &&
+           g->type == op->type && u->type == op->type && ggml_are_same_shape(g, op) &&
+           ggml_are_same_shape(u, op) && ggml_is_contiguous(g) && ggml_is_contiguous(u) &&
+           ggml_is_contiguous(op) && ggml_is_matrix(op) && op->ne[1] <= 32;
+}
+
+static bool try_ffn(ggml_cgraph * graph, int i, const std::vector<char> & done) {
+    if (i+3 >= graph->n_nodes || done[i+1] || done[i+2] || done[i+3] ||
+        !ggml_can_fuse_subgraph(graph, i, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT}, {i+3})) {
+        return false;
+    }
+    auto ** nodes = graph->nodes + i;
+    auto * glu = nodes[2];
+    auto * down = nodes[3];
+    if (!split_swiglu(glu) || down->src[1] != glu ||
+        !((glu->src[0] == nodes[0] && glu->src[1] == nodes[1]) ||
+          (glu->src[0] == nodes[1] && glu->src[1] == nodes[0])) ||
+        nodes[0]->src[1] != nodes[1]->src[1] || !freeane_supports_mul_mat(nodes[0]) ||
+        !freeane_supports_mul_mat(nodes[1]) || !freeane_supports_mul_mat(down)) return false;
+    const auto * x = nodes[0]->src[1];
+    const auto * g = glu->src[0]->src[0];
+    const auto * u = glu->src[1]->src[0];
+    const auto * d = down->src[0];
+    auto * buf = g->buffer;
+    if (g->type != GGML_TYPE_F16 || u->type != GGML_TYPE_F16 || d->type != GGML_TYPE_F16 ||
+        !buf || buf != u->buffer || buf != d->buffer || buf->buft != ggml_backend_freeane_buffer_type() ||
+        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+    auto * ctx = static_cast<freeane_buf_ctx *>(buf->context);
+    if (!ctx->read_only) return false;
+    const int n = int(g->ne[1]), k = int(g->ne[0]), dn = int(d->ne[1]);
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    const freeane_buf_ctx::block_key key { g->data, u->data, d->data, n, k, dn };
+    auto entry = ctx->blocks.emplace(key, nullptr);
+    if (entry.second) {
+        entry.first->second = freeane_prepare_ffn(ctx->dev.get(), n, k, static_cast<const uint16_t *>(g->data),
+                static_cast<const uint16_t *>(u->data), dn, static_cast<const uint16_t *>(d->data));
+    }
+    auto * plan = entry.first->second;
+    if (!plan) return false;
+    // The allocator can reuse x for down. Preserve x if evaluation fails.
+    std::vector<float> result(size_t(dn)*x->ne[1]);
+    if (!freeane_run_ffn(plan, int(x->ne[1]), static_cast<const float *>(x->data), result.data())) return false;
+    std::memcpy(down->data, result.data(), result.size()*sizeof(float));
+    return true;
+}
+#endif
+
 static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<freeane_ctx *>(backend->context);
     std::vector<char> done(graph->n_nodes, 0);
@@ -428,7 +486,23 @@ static ggml_status ggml_backend_freeane_graph_compute(ggml_backend_t backend, gg
             case GGML_OP_TRANSPOSE:
             case GGML_OP_PERMUTE:
                 continue;
+#ifdef __APPLE__
+            case GGML_OP_GLU: {
+                if (!split_swiglu(op)) return GGML_STATUS_FAILED;
+                const auto * g = static_cast<const float *>(op->src[0]->data);
+                const auto * u = static_cast<const float *>(op->src[1]->data);
+                auto * y = static_cast<float *>(op->data);
+                for (int64_t j = 0; j < ggml_nelements(op); ++j) y[j] = g[j]/(1.f + std::exp(-g[j]))*u[j];
+                break;
+            }
+#endif
             case GGML_OP_MUL_MAT: {
+#ifdef __APPLE__
+                if (try_ffn(graph, i, done)) {
+                    i += 3;
+                    break;
+                }
+#endif
                 if (ggml_backend_freeane_try_fused(ctx, graph, i, done)) {
                     break;
                 }
@@ -536,6 +610,13 @@ static bool ggml_backend_freeane_device_supports_op(ggml_backend_dev_t, const gg
             return true;
         case GGML_OP_MUL_MAT:
             return freeane_supports_mul_mat(op);
+#ifdef __APPLE__
+        case GGML_OP_GLU:
+            return split_swiglu(op) && op->src[0]->op == GGML_OP_MUL_MAT &&
+                   op->src[1]->op == GGML_OP_MUL_MAT && op->src[0]->src[1] == op->src[1]->src[1] &&
+                   op->src[0]->src[0]->type == GGML_TYPE_F16 && op->src[1]->src[0]->type == GGML_TYPE_F16 &&
+                   freeane_supports_mul_mat(op->src[0]) && freeane_supports_mul_mat(op->src[1]);
+#endif
         default:
             return false;
     }
