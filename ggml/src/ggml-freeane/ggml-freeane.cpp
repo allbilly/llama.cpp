@@ -25,7 +25,6 @@
 #if defined(__linux__) && defined(__aarch64__)
 #include <arm_neon.h>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <thread>
@@ -94,6 +93,11 @@ struct freeane_buf_ctx {
 // Decode only. ANE computes the prefix, host workers compute disjoint
 // output rows directly from the original contiguous F16 weights.
 struct split_decode {
+    static constexpr int n_workers = 3;
+    struct seg {
+        const uint16_t * w;
+        int end;
+    };
     std::mutex dispatch;
     uint64_t completed = 0;
     std::mutex mu;
@@ -101,30 +105,69 @@ struct split_decode {
     std::vector<std::thread> threads;
     bool stop = false;
     std::atomic<unsigned> generation{0};
+    std::atomic<int> next_row{0}, pending{0}, sleeping{0}, waiter{0};
     std::atomic<bool> invalid{false};
-    int pending = 0, n = 0, k = 0;
+    int n = 0, k = 0, n_segs = 0;
+    seg segs[4];
     const float * x = nullptr;
-    const uint16_t * w = nullptr;
     float * y = nullptr;
     static int host_rows(int m, int n, int k) {
         if (m != 1 || (k != 576 && k != 1536) || n < 512) return 0;
         const char * mode = std::getenv("LLAMA_FREEANE_SPLIT");
-        if (!mode) return 0;
-        if (std::strcmp(mode, "auto")) return 0;
-        const int percent = n <= 960 ? 70 : n > 4096 ? 40 : 50;
-        return int(int64_t(n) * percent / 100 / 32 * 32);
+        if (!mode || std::strcmp(mode, "auto")) return 0;
+        // Small projections finish faster on CPU than ANE launch latency.
+        if (int64_t(n) * k <= 1000000) return n;
+        if (n > 16384) return (n - 16384) & ~31;
+        return int(int64_t(n) * 75 / 100 / 32 * 32);
     }
 
-    void worker(int id) {
-        unsigned seen = 0;
-        std::unique_lock<std::mutex> lock(mu);
+    const uint16_t * row_ptr(int i) const {
+        int base = 0;
+        for (int s = 0; s < n_segs; ++s) {
+            if (i < segs[s].end) return segs[s].w + size_t(i - base) * k;
+            base = segs[s].end;
+        }
+        return segs[n_segs - 1].w;
+    }
+
+    void work() {
+        const int chunk = n > 4096 ? 128 : 32;
         for (;;) {
-            ready.wait(lock, [&] { return stop || seen != generation; });
-            if (stop) return;
-            seen = generation;
-            lock.unlock();
-            for (int i = id * n / 3; i < (id + 1) * n / 3; ++i) {
-                const uint16_t * row = w + size_t(i) * k;
+            const int beg = next_row.fetch_add(chunk, std::memory_order_relaxed);
+            if (beg >= n) break;
+            const int end = std::min(beg + chunk, n);
+            int i = beg;
+            for (; i + 1 < end; i += 2) {
+                const uint16_t * r0 = row_ptr(i);
+                const uint16_t * r1 = row_ptr(i + 1);
+                float32x4_t a0 = vdupq_n_f32(0), b0 = a0, c0 = a0, d0 = a0;
+                float32x4_t a1 = a0, b1 = a0, c1 = a0, d1 = a0;
+                for (int j = 0; j < k; j += 16) {
+                    const float32x4_t x0 = vld1q_f32(x + j);
+                    const float32x4_t x1 = vld1q_f32(x + j + 4);
+                    const float32x4_t x2 = vld1q_f32(x + j + 8);
+                    const float32x4_t x3 = vld1q_f32(x + j + 12);
+                    const auto lo0 = vreinterpretq_f16_u16(vld1q_u16(r0 + j));
+                    const auto hi0 = vreinterpretq_f16_u16(vld1q_u16(r0 + j + 8));
+                    const auto lo1 = vreinterpretq_f16_u16(vld1q_u16(r1 + j));
+                    const auto hi1 = vreinterpretq_f16_u16(vld1q_u16(r1 + j + 8));
+                    a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(lo0)), x0);
+                    b0 = vfmaq_f32(b0, vcvt_high_f32_f16(lo0), x1);
+                    c0 = vfmaq_f32(c0, vcvt_f32_f16(vget_low_f16(hi0)), x2);
+                    d0 = vfmaq_f32(d0, vcvt_high_f32_f16(hi0), x3);
+                    a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_low_f16(lo1)), x0);
+                    b1 = vfmaq_f32(b1, vcvt_high_f32_f16(lo1), x1);
+                    c1 = vfmaq_f32(c1, vcvt_f32_f16(vget_low_f16(hi1)), x2);
+                    d1 = vfmaq_f32(d1, vcvt_high_f32_f16(hi1), x3);
+                }
+                const float v0 = vaddvq_f32(vaddq_f32(vaddq_f32(a0, b0), vaddq_f32(c0, d0)));
+                const float v1 = vaddvq_f32(vaddq_f32(vaddq_f32(a1, b1), vaddq_f32(c1, d1)));
+                y[i] = v0;
+                y[i + 1] = v1;
+                if (!std::isfinite(v0) || !std::isfinite(v1)) invalid.store(true, std::memory_order_relaxed);
+            }
+            for (; i < end; ++i) {
+                const uint16_t * row = row_ptr(i);
                 float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
                 for (int j = 0; j < k; j += 16) {
                     const auto lo = vreinterpretq_f16_u16(vld1q_u16(row + j));
@@ -137,15 +180,32 @@ struct split_decode {
                 y[i] = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
                 if (!std::isfinite(y[i])) invalid.store(true, std::memory_order_relaxed);
             }
-            lock.lock();
-            if (!--pending) finished.notify_one();
-            lock.unlock();
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
-            while (generation.load(std::memory_order_acquire) == seen &&
-                   std::chrono::steady_clock::now() < until) {
+        }
+    }
+
+    void worker() {
+        unsigned seen = 0;
+        for (;;) {
+            unsigned g = generation.load(std::memory_order_acquire);
+            for (int s = 0; g == seen && s < 20000; ++s) {
                 __asm__ volatile("yield");
+                g = generation.load(std::memory_order_acquire);
             }
-            lock.lock();
+            if (g == seen) {
+                std::unique_lock<std::mutex> lock(mu);
+                sleeping.fetch_add(1, std::memory_order_relaxed);
+                ready.wait(lock, [&] { return stop || generation.load(std::memory_order_acquire) != seen; });
+                sleeping.fetch_sub(1, std::memory_order_relaxed);
+                if (stop) return;
+                g = generation.load(std::memory_order_acquire);
+            }
+            seen = g;
+            work();
+            if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+                waiter.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lock(mu);
+                finished.notify_one();
+            }
         }
     }
     ~split_decode() {
@@ -154,25 +214,36 @@ struct split_decode {
         for (auto & t : threads) t.join();
     }
     bool run(const freeane_weight * plan, const float * input, float * output,
-             const uint16_t * tail, int prefix, int rows, int cols) {
+             const seg * s, int count, int prefix, int rows, int cols) {
         std::lock_guard<std::mutex> serial(dispatch);
         try {
-            while (threads.size() < 3) threads.emplace_back(&split_decode::worker, this, int(threads.size()));
+            while (int(threads.size()) < n_workers) threads.emplace_back(&split_decode::worker, this);
         } catch (const std::system_error &) {
             return false;
         }
-        std::unique_lock<std::mutex> lock(mu);
-        n = rows; k = cols; x = input; y = output + prefix; w = tail;
-        pending = 3;
-        invalid = false;
-        ++generation;
-        lock.unlock();
-        ready.notify_all();
-        const bool ok = freeane_run(plan, 1, input, output);
-        lock.lock();
-        finished.wait(lock, [&] { return !pending; });
-        if (!ok || invalid) return false;
-        ++completed;
+        n = rows; k = cols; x = input; y = output + prefix; n_segs = count;
+        for (int i = 0; i < count; ++i) segs[i] = s[i];
+        next_row.store(0, std::memory_order_relaxed);
+        invalid.store(false, std::memory_order_relaxed);
+        pending.store(n_workers, std::memory_order_release);
+        generation.fetch_add(1, std::memory_order_release);
+        if (sleeping.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mu);
+            ready.notify_all();
+        }
+        const bool ok = !plan || freeane_run(plan, 1, input, output);
+        work();
+        for (int s = 0; pending.load(std::memory_order_acquire) && s < 20000; ++s) {
+            __asm__ volatile("yield");
+        }
+        if (pending.load(std::memory_order_acquire)) {
+            waiter.store(1, std::memory_order_seq_cst);
+            std::unique_lock<std::mutex> lock(mu);
+            finished.wait(lock, [&] { return !pending.load(std::memory_order_seq_cst); });
+            waiter.store(0, std::memory_order_relaxed);
+        }
+        if (!ok || invalid.load(std::memory_order_relaxed)) return false;
+        if (plan) ++completed;
         return true;
     }
 };
@@ -433,12 +504,19 @@ static ggml_status ggml_backend_freeane_compute_mul_mat(freeane_ctx * ctx, ggml_
 #if defined(__linux__) && defined(__aarch64__)
             const int host = split_decode::host_rows(a->ne[1], w->ne[1], w->ne[0]);
             if (host && w->type == GGML_TYPE_F16 && ggml_is_contiguous(w)) {
-                ggml_tensor prefix = *w;
-                prefix.ne[1] -= host;
-                pw = find_or_prepare_weight(c, &prefix);
-                const auto * tail = static_cast<const uint16_t *>(w->data) + prefix.ne[1] * w->ne[0];
-                return pw && ctx->split.run(pw, static_cast<const float *>(a->data), static_cast<float *>(op->data),
-                                            tail, prefix.ne[1], host, w->ne[0]) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                const int prefix_n = int(w->ne[1]) - host;
+                if (prefix_n > 0) {
+                    ggml_tensor prefix = *w;
+                    prefix.ne[1] = prefix_n;
+                    pw = find_or_prepare_weight(c, &prefix);
+                    if (!pw) return GGML_STATUS_FAILED;
+                } else {
+                    pw = nullptr;
+                }
+                const auto * tail = static_cast<const uint16_t *>(w->data) + size_t(prefix_n) * w->ne[0];
+                const split_decode::seg s { tail, host };
+                return ctx->split.run(pw, static_cast<const float *>(a->data), static_cast<float *>(op->data),
+                                      &s, 1, prefix_n, host, w->ne[0]) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
             }
 #endif
             pw = find_or_prepare_weight(c, w);
@@ -506,41 +584,63 @@ static int ggml_backend_freeane_try_fused(freeane_ctx * ctx, ggml_cgraph * graph
     for (const ggml_tensor * g : group) key.emplace_back(g->src[0]->data, int(g->src[0]->type));
     int host = 0;
 #if defined(__linux__) && defined(__aarch64__)
-    const ggml_tensor * last = group.back()->src[0];
-    if (last->type == GGML_TYPE_F16) {
-        host = std::min(split_decode::host_rows(m, total, k), int(last->ne[1]));
-        if (host) key.emplace_back(nullptr, host);
+    split_decode::seg segs[4];
+    int n_segs = 0;
+    const int req_host = split_decode::host_rows(m, total, k);
+    if (req_host && group.size() <= 4) {
+        int cap = 0;
+        for (int gi = int(group.size()) - 1; gi >= 0 && group[gi]->src[0]->type == GGML_TYPE_F16; --gi) {
+            cap += int(group[gi]->src[0]->ne[1]);
+        }
+        host = std::min(req_host, cap);
+        const int prefix = total - host;
+        int cur = 0, end = 0;
+        for (const ggml_tensor * g : group) {
+            const int gn = int(g->src[0]->ne[1]);
+            if (cur + gn > prefix) {
+                const int skip = std::max(0, prefix - cur);
+                end += gn - skip;
+                segs[n_segs++] = { static_cast<const uint16_t *>(g->src[0]->data) + size_t(skip) * k, end };
+            }
+            cur += gn;
+        }
+        if (host && prefix > 0) key.emplace_back(nullptr, host);
     }
 #endif
-    freeane_weight * & plan = ctx->fused[key];
-    if (!plan) {
-        std::vector<uint16_t> combined(size_t(total) * k);
-        std::vector<float> row(k);
-        int offset = 0;
-        for (const ggml_tensor * g : group) {
-            const ggml_tensor * w = g->src[0];
-            if (w->type == GGML_TYPE_F16) {
-                for (int64_t c = 0; c < w->ne[1]; ++c)
-                    std::memcpy(combined.data() + size_t(offset + c) * k,
-                                static_cast<const char *>(w->data) + c * w->nb[1], size_t(k) * 2);
-            } else {
-                auto to_float = ggml_get_type_traits(w->type)->to_float;
-                for (int64_t c = 0; c < w->ne[1]; ++c) {
-                    to_float(static_cast<const char *>(w->data) + c * w->nb[1], row.data(), k);
-                    ggml_fp32_to_fp16_row(row.data(), reinterpret_cast<ggml_fp16_t *>(combined.data() + size_t(offset + c) * k), k);
+    freeane_weight * plan = nullptr;
+    if (total - host > 0) {
+        freeane_weight * & cached = ctx->fused[key];
+        if (!cached) {
+            std::vector<uint16_t> combined(size_t(total - host) * k);
+            std::vector<float> row(k);
+            int offset = 0;
+            for (const ggml_tensor * g : group) {
+                const ggml_tensor * w = g->src[0];
+                const int take = std::min(int(w->ne[1]), total - host - offset);
+                if (take <= 0) break;
+                if (w->type == GGML_TYPE_F16) {
+                    for (int c = 0; c < take; ++c)
+                        std::memcpy(combined.data() + size_t(offset + c) * k,
+                                    static_cast<const char *>(w->data) + c * w->nb[1], size_t(k) * 2);
+                } else {
+                    auto to_float = ggml_get_type_traits(w->type)->to_float;
+                    for (int c = 0; c < take; ++c) {
+                        to_float(static_cast<const char *>(w->data) + c * w->nb[1], row.data(), k);
+                        ggml_fp32_to_fp16_row(row.data(), reinterpret_cast<ggml_fp16_t *>(combined.data() + size_t(offset + c) * k), k);
+                    }
                 }
+                offset += take;
             }
-            offset += int(w->ne[1]);
+            cached = freeane_prepare(ctx->dev.get(), total - host, k, combined.data());
+            if (!cached) { ctx->fused.erase(key); return 0; }
         }
-        plan = freeane_prepare(ctx->dev.get(), total - host, k, combined.data());
-        if (!plan) { ctx->fused.erase(key); return 0; }
+        plan = cached;
     }
     ctx->scratch.resize(size_t(m) * total);
 #if defined(__linux__) && defined(__aarch64__)
     if (host) {
-        const auto * tail = static_cast<const uint16_t *>(last->data) + (last->ne[1] - host) * k;
-        if (!ctx->split.run(plan, static_cast<const float *>(a->data), ctx->scratch.data(), tail,
-                            total - host, host, k)) return 0;
+        if (!ctx->split.run(plan, static_cast<const float *>(a->data), ctx->scratch.data(),
+                            segs, n_segs, total - host, host, k)) return 0;
     } else
 #endif
     if (!freeane_run(plan, m, static_cast<const float *>(a->data), ctx->scratch.data())) return 0;
