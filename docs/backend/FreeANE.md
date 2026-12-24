@@ -74,20 +74,30 @@ With this model and the same 32-token `llama-simple` prompt above, the M1
 submitted 1,680 batches and matched CPU tokens `701 288 1012 30 198 198 504 808`.
 
 On Linux arm64 `LLAMA_FREEANE_SPLIT=auto` enables experimental concurrent
-decode for eligible F16 projections with K=576 or 1536 and N≥512. Use
+decode for single-token F16 projections with K=576 or 1536 and N≥512. Use
 `FREEANE_FORCE_MATMUL=1 LLAMA_FREEANE_DECODE_QKV=1 OMP_WAIT_POLICY=PASSIVE`
-and `-t 1` on four performance cores. Three additional CPU workers compute
-the tail with FP32 accumulation while ANE computes the prefix. Check the
-`split projections` and `device submissions` counters with `-v`. Unset
-`LLAMA_FREEANE_SPLIT` to benchmark whole projections on ANE. Rounding
-can differ from both CPU and ANE execution.
+and `-t 1` on four performance cores. The main thread and three CPU workers
+compute the host share with FP32 accumulation while ANE computes the prefix.
+Projections with N*K ≤ 1,000,000 (O, QKV and down on SmolLM2) run entirely on
+the host NEON path. Gate+up splits 75% CPU / 25% ANE. Projections wider than
+16,384 rows keep one 16,384-row ANE tile and compute the remaining rows on the
+host, limiting the vocabulary head to one ANE tile. Check the `split
+projections` and `device submissions` counters with `-v`. Unset
+`LLAMA_FREEANE_SPLIT` to benchmark whole projections on ANE. Rounding can
+differ from both CPU and ANE execution.
 
-Observed `llama-bench` results in tokens/s on this shared M1 host, with warmup
-and the flags above. One-minute load was 3.06 before the CLI smoke and 2.51
-after the benchmark. The NAND sensor read 55.4 and 54.4 C respectively;
-CPU and ANE temperatures were unavailable. These are not isolated measurements.
+Observed `tg128` `llama-bench` results in tokens/s on this shared base M1 host
+(Asahi Linux 7.3.8+, SmolLM2-135M-Instruct F16, `reuse_bars=N`,
+`poll_sleep_us=1`). The rows use one host thread with QKV grouping; hybrid uses
+`LLAMA_FREEANE_SPLIT=auto`.
 
-| Workload | Trial 1 | Trial 2 | Trial 3 | Median |
-| -------- | ------: | ------: | ------: | -----: |
-| pp512    |  372.91 |  370.51 |  378.15 | 372.91 |
-| tg128    |   49.22 |   50.73 |   51.14 |  50.73 |
+| Workload | Mode | Before | After | Change |
+| -------- | ---- | -----: | ----: | -----: |
+| tg128    | Pure ANE 1T QKV (`LLAMA_FREEANE_DECODE_QKV=1`) | 85.98 | 90.87 (median, 4 rounds) | +5.7% |
+| tg128    | Hybrid 1T QKV (`LLAMA_FREEANE_SPLIT=auto`) | 99.15 | 140.07 (median, 4 rounds) | +41.3% |
+| tg128    | CPU-only 4T reference | 108.32 | 94.74–108.32 | Hybrid ~1.30–1.48× CPU |
+
+Hybrid mode dropped device jobs from 15,738 to 3,999 on SmolLM2. Prefill is
+unchanged by this decode-only path. All modes matched eight-token greedy
+output; four-chunk WikiText-2 perplexity was 17.8725 on CPU and 17.8712 on
+FreeANE.
