@@ -22,6 +22,7 @@ The following sections describe how to build with different backends and options
 * [HIP](#hip)
 * [HRX](#hrx)
 * [Vulkan](#vulkan)
+* [FreeANE](#freeane)
 * [CANN](#cann)
 * [ZenDNN](#zendnn)
 * [Arm® KleidiAI™](#arm-kleidiai)
@@ -595,6 +596,16 @@ This is the only step different from [above](#common-steps) instructions.
 ```bash
 cmake -B build -DGGML_VULKAN=1 -DGGML_METAL=OFF
 cmake --build build --config Release
+```
+
+## FreeANE
+
+For Apple M1 on Asahi Linux or experimental macOS, install the
+[FreeANE runtime](backend/FreeANE.md) and enable the accelerator with:
+
+```sh
+cmake -B build -DGGML_FREEANE=ON -DCMAKE_PREFIX_PATH="$HOME/.local"
+cmake --build build --config Release -j 4
 ```
 
 ## CANN
