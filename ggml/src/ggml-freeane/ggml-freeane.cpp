@@ -279,6 +279,10 @@ static bool freeane_supports_mul_mat(const ggml_tensor * op) {
         return false;
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
+#ifdef FREEANE_COREML_PROBE
+    // Bound the fixed-weight experiment to one transformer block.
+    if (std::strncmp(w->name, "blk.0.", 6) != 0 || m > 128) return false;
+#endif
     return m >= 1 && m <= 512 && n > 0 && n <= INT32_MAX && k > 0 && k <= INT32_MAX &&
            freeane_prefers_matmul(int(m), int(n), int(k)) &&
            a->ne[0] == k && op->ne[0] == n && op->ne[1] == m &&
