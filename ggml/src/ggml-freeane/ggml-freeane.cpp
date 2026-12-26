@@ -268,6 +268,9 @@ const freeane_weight * find_or_prepare_weight(freeane_buf_ctx * ctx, const ggml_
     return pw.release();
 }
 
+#ifdef FREEANE_COREML_PROBE
+extern "C" bool freeane_probe_ffn();
+#endif
 static bool freeane_supports_mul_mat(const ggml_tensor * op) {
     if (ggml_get_src_scale(op, 0) || ggml_get_src_scale(op, 1) ||
         ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
@@ -280,8 +283,9 @@ static bool freeane_supports_mul_mat(const ggml_tensor * op) {
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
 #ifdef FREEANE_COREML_PROBE
-    // Bound the fixed-weight experiment to one transformer block.
-    if (std::strncmp(w->name, "blk.0.", 6) != 0 || m > 128) return false;
+    // One full block plus three optional feed-forward matrices.
+    if (m > 128 || (std::strncmp(w->name, "blk.0.", 6) != 0 &&
+        !(freeane_probe_ffn() && std::strncmp(w->name, "blk.1.ffn_", 10) == 0))) return false;
 #endif
     return m >= 1 && m <= 512 && n > 0 && n <= INT32_MAX && k > 0 && k <= INT32_MAX &&
            freeane_prefers_matmul(int(m), int(n), int(k)) &&
