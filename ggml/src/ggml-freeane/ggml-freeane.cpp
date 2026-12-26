@@ -6,7 +6,7 @@
 
 #ifdef __APPLE__
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
 #include <mach/vm_region.h>
 #endif
 
@@ -111,16 +111,16 @@ bool is_read_only_mapping(const void * base, size_t size) {
     std::free(line);
     return read_only;
 #elif defined(__APPLE__)
-    mach_vm_address_t addr = reinterpret_cast<mach_vm_address_t>(base);
-    const mach_vm_address_t end = addr + size;
+    vm_address_t addr = reinterpret_cast<vm_address_t>(base);
+    const vm_address_t end = addr + size;
     if (!size || end < addr) return false;
     while (addr < end) {
-        mach_vm_size_t region = 0;
+        vm_size_t region = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
         const auto requested = addr;
-        const kern_return_t status = mach_vm_region(mach_task_self(), &addr, &region,
+        const kern_return_t status = vm_region_64(mach_task_self(), &addr, &region,
             VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object);
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
         if (status != KERN_SUCCESS || addr > requested || !region || addr + region <= requested ||
