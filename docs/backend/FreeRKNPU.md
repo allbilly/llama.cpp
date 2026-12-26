@@ -25,7 +25,7 @@ FreeRKNPU offloads unscaled `MUL_MAT` operations with contiguous 2D tensors and 
 
 | Operation | Activations | Weights     | Output      | Shapes                         |
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
-| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..4096`, `N=1..UINT32_MAX`, `K=1..16384` |
+| `MUL_MAT` | F32 `[M,K]` | F16 or Q8_0 `[N,K]` | F32 `[M,N]` | `M=1..4096`, `N=1..UINT32_MAX`, `K=1..16384` |
 
 The table shows the default runtime limits. The runtime handles tiling and padding. Both drivers offload supported multi-row operations, typical of prompt processing. For single-token generation, `freerknpu_prefers_matmul()` selects the single-row policy shown above. Unsupported operations stay on the CPU.
 
@@ -116,7 +116,7 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 ## Limitations
 
 - Operations that request a specific activation or accumulator precision stay on the CPU.
-- Matrix multiplications with quantized weights stay on the CPU.
+- Q8_0 requires `K` divisible by 32. FreeRKNPU expands Q8_0 weights to F16 on a cache miss or when caching is unavailable. Other quantized weights stay on the CPU.
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
-- FreeRKNPU caches prepared model weights. Keep the mapped file and its permissions unchanged while the model is loaded. If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy of cached weights to detect changes.
+- FreeRKNPU caches prepared model weights. Keep the mapped file and its permissions unchanged while the model is loaded. If the backend cannot verify a read-only file mapping, it keeps a copy of the original weight bytes to detect changes.
 - `FREERKNPU_DRIVER=rknpu-exclusive` holds an advisory lock for the session. Other FreeRKNPU processes can open the device but must wait to submit work in shared mode. A competing exclusive lock request fails.
