@@ -25,7 +25,7 @@ FreeRKNPU offloads unscaled `MUL_MAT` operations with contiguous 2D tensors and 
 
 | Operation | Activations | Weights     | Output      | Shapes                         |
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
-| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N=1..UINT32_MAX`, `K=1..4096` |
+| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..4096`, `N=1..UINT32_MAX`, `K=1..16384` |
 
 The table shows the default runtime limits. The runtime handles tiling and padding. Both drivers offload supported multi-row operations, typical of prompt processing. For single-token generation, `freerknpu_prefers_matmul()` selects the single-row policy shown above. Unsupported operations stay on the CPU.
 
@@ -48,18 +48,19 @@ When OpenMP is enabled and available, the adapter requests four workers for F32 
 
 ## 1. Install FreeRKNPU Runtime
 
-The backend requires a compatible `freerknpu` 0.3.x CMake package, starting at 0.3.0. On Debian or Ubuntu, install the DRM headers first:
+The `freerknpu` development branch requires a `freerknpu` 0.4.x CMake package. The frozen `freerknpu-pr1` branch uses 0.3.x. On Debian or Ubuntu, install the DRM headers first:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y build-essential cmake git libdrm-dev
 ```
 
-Clone, build and install the tested FreeRKNPU 0.3.0 revision:
+Install the tested FreeRKNPU 0.4.0 development revision in a separate prefix:
 
 ```sh
 git clone https://github.com/allbilly/freerknpu.git
-git -C freerknpu checkout --detach b5d786b0bf86ec19b959a0b312abc9a172a1917b
-cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+git -C freerknpu fetch origin 54785fad5b9b8929ffd6579fa89de4c30a29bd16
+git -C freerknpu checkout --detach 54785fad5b9b8929ffd6579fa89de4c30a29bd16
+cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local/freerknpu-0.4"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
 ```
@@ -78,14 +79,14 @@ From the root of the llama.cpp repository, run:
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON \
     -DLLAMA_BUILD_TESTS=ON \
-    -DCMAKE_PREFIX_PATH="$HOME/.local"
+    -DCMAKE_PREFIX_PATH="$HOME/.local/freerknpu-0.4"
 cmake --build build --config Release -j "$(nproc)"
 ```
 
 For dynamically loaded backends, add `-DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON` to the configure command. If the loader cannot find `libfreerknpu.so`, run:
 
 ```sh
-export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HOME/.local/freerknpu-0.4/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 ## 3. Run and Verify
