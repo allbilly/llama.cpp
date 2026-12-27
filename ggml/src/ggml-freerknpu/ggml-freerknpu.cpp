@@ -1289,6 +1289,257 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         }
     }
 
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    // Split-K token-major FlashDecoding: streams all KV heads of each token contiguously across 4 threads.
+    if (n_q == 1 && (!mask || mask->ne[2] == 1) && k->ne[2] > 1 && n_h <= 64 &&
+        rk2 <= 8 && rv2 <= 8 && (dk % 16) == 0 && (dv % 16) == 0 &&
+        k->nb[2] == size_t(dk) * sizeof(uint16_t) && v->nb[2] == size_t(dv) * sizeof(uint16_t) &&
+        nbk1 >= size_t(k->ne[2]) * k->nb[2] && nbv1 >= size_t(v->ne[2]) * v->nb[2]) {
+        const float16_t * mp = mask ? reinterpret_cast<const float16_t *>(mask->data) : nullptr;
+        const uint16_t * mu = reinterpret_cast<const uint16_t *>(mp);
+        int j_lo = 0, j_hi = n_kv - 1;
+        if (mu) {
+            find_mask_range_1(mu, n_kv, j_lo, j_hi);
+        }
+        const int j_len = j_hi >= j_lo ? (j_hi - j_lo + 1) : 0;
+        if (j_len == 0) {
+            for (int h = 0; h < n_h; ++h) {
+                std::memset(static_cast<char *>(dst->data) + size_t(h) * dst->nb[1], 0, size_t(dv) * sizeof(float));
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+        if (j_len >= 64) {
+            const int n_kv_k = static_cast<int>(k->ne[2]);
+            const int n_kv_v = static_cast<int>(v->ne[2]);
+            alignas(16) float16_t qh[64 * 512];
+            const float32x4_t vs = vdupq_n_f32(scale);
+            for (int h = 0; h < n_h; ++h) {
+                const float * qs = reinterpret_cast<const float *>(static_cast<const char *>(q->data) + size_t(h) * q->nb[2]);
+                float16_t * qd = qh + size_t(h) * dk;
+                for (int d = 0; d < dk; d += 4) {
+                    vst1_f16(qd + d, vcvt_f16_f32(vmulq_f32(vld1q_f32(qs + d), vs)));
+                }
+            }
+            constexpr int MAX_T = 4;
+            const int nt = (int64_t(j_len) * n_kv_k * dk >= 131072) ? MAX_T : 1;
+            float mx_t[MAX_T][64];
+            float l_t[MAX_T][64];
+            ctx->fa_s.resize(size_t(j_len) * n_h);
+            ctx->fa_o.resize(size_t(nt) * n_h * dv);
+            float * sc_all = ctx->fa_s.data();
+            float * o_t = ctx->fa_o.data();
+
+            auto run_splitk = [&](int tid, int nw) {
+                const int jj0 = j_len * tid / nw;
+                const int jj1 = j_len * (tid + 1) / nw;
+                const int j_cnt = jj1 - jj0;
+                for (int h = 0; h < n_h; ++h) {
+                    mx_t[tid][h] = -INFINITY;
+                    l_t[tid][h] = 0.0f;
+                }
+                if (j_cnt <= 0) {
+                    return;
+                }
+                float * sc_loc = sc_all + size_t(jj0) * n_h;
+                const char * k_base = static_cast<const char *>(k->data);
+                for (int jj = 0; jj < j_cnt; ++jj) {
+                    const int j = j_lo + jj0 + jj;
+                    if (jj + 2 < j_cnt) {
+                        __builtin_prefetch(k_base + size_t(j + 2) * nbk1, 0, 0);
+                    }
+                    float * sc_row = sc_loc + size_t(jj) * n_h;
+                    if (mu && mu[j] == 0xfc00u) {
+                        for (int h = 0; h < n_h; ++h) {
+                            sc_row[h] = -INFINITY;
+                        }
+                        continue;
+                    }
+                    const float mv = mp ? static_cast<float>(mp[j]) : 0.0f;
+                    const float16_t * k_row = reinterpret_cast<const float16_t *>(k_base + size_t(j) * nbk1);
+                    for (int ik = 0; ik < n_kv_k; ++ik) {
+                        const float16_t * kj = k_row + size_t(ik) * dk;
+                        const int h0 = ik * rk2;
+                        float16x8_t a0[8], a1[8];
+                        for (int u = 0; u < rk2; ++u) {
+                            a0[u] = vdupq_n_f16(0);
+                            a1[u] = vdupq_n_f16(0);
+                        }
+                        for (int d = 0; d < dk; d += 16) {
+                            const float16x8_t kv0 = vld1q_f16(kj + d), kv1 = vld1q_f16(kj + d + 8);
+                            for (int u = 0; u < rk2; ++u) {
+                                const float16_t * qhu = qh + size_t(h0 + u) * dk + d;
+                                a0[u] = vfmaq_f16(a0[u], vld1q_f16(qhu), kv0);
+                                a1[u] = vfmaq_f16(a1[u], vld1q_f16(qhu + 8), kv1);
+                            }
+                        }
+                        for (int u = 0; u < rk2; ++u) {
+                            float dot = hsum_f16x8(vaddq_f16(a0[u], a1[u]));
+                            if (logit_softcap != 0.0f) {
+                                dot = logit_softcap * std::tanh(dot);
+                            }
+                            const float vq = dot + mv;
+                            sc_row[h0 + u] = vq;
+                            if (vq > mx_t[tid][h0 + u]) {
+                                mx_t[tid][h0 + u] = vq;
+                            }
+                        }
+                    }
+                }
+                const float32x4_t vcut = vdupq_n_f32(-88.0f), vzero = vdupq_n_f32(0.0f);
+                float inv_l[64] = {};
+                for (int jj = 0; jj < j_cnt; ++jj) {
+                    float * sc_row = sc_loc + size_t(jj) * n_h;
+                    int h = 0;
+                    for (; h + 4 <= n_h; h += 4) {
+                        float32x4_t vmx = vld1q_f32(mx_t[tid] + h);
+                        float32x4_t x = vsubq_f32(vld1q_f32(sc_row + h), vmx);
+                        float32x4_t e = vbslq_f32(vcgtq_f32(x, vcut), fast_exp_f32x4(x), vzero);
+                        vst1q_f32(sc_row + h, e);
+                        vst1q_f32(l_t[tid] + h, vaddq_f32(vld1q_f32(l_t[tid] + h), e));
+                    }
+                    for (; h < n_h; ++h) {
+                        const float x = sc_row[h] - mx_t[tid][h];
+                        const float e = (std::isfinite(mx_t[tid][h]) && x > -88.0f) ? std::exp(x) : 0.0f;
+                        sc_row[h] = e;
+                        l_t[tid][h] += e;
+                    }
+                }
+                for (int h = 0; h < n_h; ++h) {
+                    if (!std::isfinite(mx_t[tid][h])) {
+                        l_t[tid][h] = 0.0f;
+                    }
+                    inv_l[h] = (l_t[tid][h] > 0.0f) ? (1.0f / l_t[tid][h]) : 0.0f;
+                }
+
+                alignas(16) float16_t acc_stack[8192];
+                std::vector<float16_t> acc_heap;
+                float16_t * acc_h = acc_stack;
+                const size_t acc_n = size_t(n_h) * dv;
+                if (acc_n > 8192) {
+                    acc_heap.resize(acc_n);
+                    acc_h = acc_heap.data();
+                }
+                std::memset(acc_h, 0, acc_n * sizeof(float16_t));
+                const char * v_base = static_cast<const char *>(v->data);
+                for (int jj = 0; jj < j_cnt; ++jj) {
+                    const int j = j_lo + jj0 + jj;
+                    if (jj + 2 < j_cnt) {
+                        __builtin_prefetch(v_base + size_t(j + 2) * nbv1, 0, 0);
+                    }
+                    const float * sc_row = sc_loc + size_t(jj) * n_h;
+                    const float16_t * v_row = reinterpret_cast<const float16_t *>(v_base + size_t(j) * nbv1);
+                    for (int iv = 0; iv < n_kv_v; ++iv) {
+                        const float16_t * vj = v_row + size_t(iv) * dv;
+                        const int h0 = iv * rv2;
+                        if (rv2 == 1) {
+                            const float16_t p = static_cast<float16_t>(sc_row[h0] * inv_l[h0]);
+                            if (p == static_cast<float16_t>(0.0f)) {
+                                continue;
+                            }
+                            float16_t * ah = acc_h + size_t(h0) * dv;
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                vst1q_f16(ah + d0, vfmaq_n_f16(vld1q_f16(ah + d0), vld1q_f16(vj + d0), p));
+                                vst1q_f16(ah + d0 + 8, vfmaq_n_f16(vld1q_f16(ah + d0 + 8), vld1q_f16(vj + d0 + 8), p));
+                            }
+                        } else if (rv2 == 2) {
+                            const float16_t p0 = static_cast<float16_t>(sc_row[h0 + 0] * inv_l[h0 + 0]);
+                            const float16_t p1 = static_cast<float16_t>(sc_row[h0 + 1] * inv_l[h0 + 1]);
+                            if (p0 == static_cast<float16_t>(0.0f) && p1 == static_cast<float16_t>(0.0f)) {
+                                continue;
+                            }
+                            float16_t * ah0 = acc_h + size_t(h0 + 0) * dv;
+                            float16_t * ah1 = acc_h + size_t(h0 + 1) * dv;
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
+                                vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vv0, p0));
+                                vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vv1, p0));
+                                vst1q_f16(ah1 + d0, vfmaq_n_f16(vld1q_f16(ah1 + d0), vv0, p1));
+                                vst1q_f16(ah1 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah1 + d0 + 8), vv1, p1));
+                            }
+                        } else {
+                            float16_t p_loc[8];
+                            bool any_nz = false;
+                            for (int u = 0; u < rv2; ++u) {
+                                const float16_t p = static_cast<float16_t>(sc_row[h0 + u] * inv_l[h0 + u]);
+                                p_loc[u] = p;
+                                any_nz |= (p != static_cast<float16_t>(0.0f));
+                            }
+                            if (!any_nz) {
+                                continue;
+                            }
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
+                                for (int u = 0; u < rv2; ++u) {
+                                    float16_t * ah = acc_h + size_t(h0 + u) * dv + d0;
+                                    vst1q_f16(ah, vfmaq_n_f16(vld1q_f16(ah), vv0, p_loc[u]));
+                                    vst1q_f16(ah + 8, vfmaq_n_f16(vld1q_f16(ah + 8), vv1, p_loc[u]));
+                                }
+                            }
+                        }
+                    }
+                }
+                float * ot_base = o_t + size_t(tid) * n_h * dv;
+                for (int h = 0; h < n_h; ++h) {
+                    const float16_t * ah = acc_h + size_t(h) * dv;
+                    float * od = ot_base + size_t(h) * dv;
+                    for (int d0 = 0; d0 < dv; d0 += 8) {
+                        const float16x8_t vh = vld1q_f16(ah + d0);
+                        vst1q_f32(od + d0 + 0, vcvt_f32_f16(vget_low_f16(vh)));
+                        vst1q_f32(od + d0 + 4, vcvt_f32_f16(vget_high_f16(vh)));
+                    }
+                }
+            };
+
+#ifdef GGML_USE_OPENMP
+            if (nt > 1) {
+                #pragma omp parallel num_threads(nt)
+                {
+                    run_splitk(omp_get_thread_num(), omp_get_num_threads());
+                }
+            } else
+#endif
+            {
+                run_splitk(0, 1);
+            }
+
+            for (int h = 0; h < n_h; ++h) {
+                float m_all = -INFINITY;
+                for (int t = 0; t < nt; ++t) {
+                    if (l_t[t][h] > 0.0f && mx_t[t][h] > m_all) {
+                        m_all = mx_t[t][h];
+                    }
+                }
+                float * oi = reinterpret_cast<float *>(static_cast<char *>(dst->data) + size_t(h) * dst->nb[1]);
+                if (!std::isfinite(m_all)) {
+                    std::memset(oi, 0, size_t(dv) * sizeof(float));
+                    continue;
+                }
+                float wt[MAX_T];
+                float w_sum = 0.0f;
+                for (int t = 0; t < nt; ++t) {
+                    wt[t] = (l_t[t][h] > 0.0f && mx_t[t][h] - m_all > -88.0f)
+                        ? l_t[t][h] * std::exp(mx_t[t][h] - m_all) : 0.0f;
+                    w_sum += wt[t];
+                }
+                const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+                for (int t = 0; t < nt; ++t) {
+                    wt[t] *= inv_w;
+                }
+                for (int d0 = 0; d0 < dv; d0 += 4) {
+                    float32x4_t acc = vdupq_n_f32(0.0f);
+                    for (int t = 0; t < nt; ++t) {
+                        if (wt[t] > 0.0f) {
+                            acc = vfmaq_n_f32(acc, vld1q_f32(o_t + (size_t(t) * n_h + h) * dv + d0), wt[t]);
+                        }
+                    }
+                    vst1q_f32(oi + d0, acc);
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+#endif
+
     const int n_blk = n_q / 8;
     const bool shared_mask = (mask != nullptr && mask->ne[2] == 1);
     int blk_lo_s[64], blk_hi_s[64];
@@ -1617,6 +1868,9 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                         }
                         for (int jj = 0; jj < j_len; ++jj) {
                             const int j = j_lo + jj;
+                            if (jj + 4 < j_len) {
+                                __builtin_prefetch(k_head + size_t(j + 4) * nbk1, 0, 0);
+                            }
                             if (mu && mu[j] == 0xfc00u) {
                                 for (int u = 0; u < gh; ++u) {
                                     sc_buf[size_t(u) * n_kv + jj] = -INFINITY;
@@ -1682,36 +1936,66 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                                 p8[u] = static_cast<float16_t>(0.0f);
                             }
                         }
-                        for (int d0 = 0; d0 < dv; d0 += 16) {
-                            float16x8_t b0[8], b1[8];
-                            for (int u = 0; u < gh; ++u) {
-                                b0[u] = vdupq_n_f16(0);
-                                b1[u] = vdupq_n_f16(0);
+                        // Stream each V row once across all dv lanes to avoid nbv1-stride cache thrashing.
+                        alignas(16) float16_t acc_v[8][512];
+                        for (int u = 0; u < gh; ++u) {
+                            std::memset(acc_v[u], 0, size_t(dv) * sizeof(float16_t));
+                        }
+                        for (int kjj = 0; kjj < j_len; ++kjj) {
+                            if (kjj + 4 < j_len) {
+                                __builtin_prefetch(v_head + size_t(j_lo + kjj + 4) * nbv1, 0, 0);
                             }
-                            for (int kjj = 0; kjj < j_len; ++kjj) {
-                                const float16_t * vj = reinterpret_cast<const float16_t *>(v_head + size_t(j_lo + kjj) * nbv1) + d0;
-                                const float16x8_t vp = vld1q_f16(sc16_buf + size_t(kjj) * 8);
-                                const float16x8_t vv0 = vld1q_f16(vj), vv1 = vld1q_f16(vj + 8);
+                            const float16x8_t vp = vld1q_f16(sc16_buf + size_t(kjj) * 8);
+                            if (vmaxvq_u16(vreinterpretq_u16_f16(vp)) == 0) {
+                                continue;
+                            }
+                            const float16_t * vj = reinterpret_cast<const float16_t *>(v_head + size_t(j_lo + kjj) * nbv1);
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
                                 switch (gh) {
-                                    case 8: b0[7] = vfmaq_laneq_f16(b0[7], vv0, vp, 7); b1[7] = vfmaq_laneq_f16(b1[7], vv1, vp, 7); [[fallthrough]];
-                                    case 7: b0[6] = vfmaq_laneq_f16(b0[6], vv0, vp, 6); b1[6] = vfmaq_laneq_f16(b1[6], vv1, vp, 6); [[fallthrough]];
-                                    case 6: b0[5] = vfmaq_laneq_f16(b0[5], vv0, vp, 5); b1[5] = vfmaq_laneq_f16(b1[5], vv1, vp, 5); [[fallthrough]];
-                                    case 5: b0[4] = vfmaq_laneq_f16(b0[4], vv0, vp, 4); b1[4] = vfmaq_laneq_f16(b1[4], vv1, vp, 4); [[fallthrough]];
-                                    case 4: b0[3] = vfmaq_laneq_f16(b0[3], vv0, vp, 3); b1[3] = vfmaq_laneq_f16(b1[3], vv1, vp, 3); [[fallthrough]];
-                                    case 3: b0[2] = vfmaq_laneq_f16(b0[2], vv0, vp, 2); b1[2] = vfmaq_laneq_f16(b1[2], vv1, vp, 2); [[fallthrough]];
+                                    case 8:
+                                        vst1q_f16(acc_v[7] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[7] + d0), vv0, vp, 7));
+                                        vst1q_f16(acc_v[7] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[7] + d0 + 8), vv1, vp, 7));
+                                        [[fallthrough]];
+                                    case 7:
+                                        vst1q_f16(acc_v[6] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[6] + d0), vv0, vp, 6));
+                                        vst1q_f16(acc_v[6] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[6] + d0 + 8), vv1, vp, 6));
+                                        [[fallthrough]];
+                                    case 6:
+                                        vst1q_f16(acc_v[5] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[5] + d0), vv0, vp, 5));
+                                        vst1q_f16(acc_v[5] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[5] + d0 + 8), vv1, vp, 5));
+                                        [[fallthrough]];
+                                    case 5:
+                                        vst1q_f16(acc_v[4] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[4] + d0), vv0, vp, 4));
+                                        vst1q_f16(acc_v[4] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[4] + d0 + 8), vv1, vp, 4));
+                                        [[fallthrough]];
+                                    case 4:
+                                        vst1q_f16(acc_v[3] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[3] + d0), vv0, vp, 3));
+                                        vst1q_f16(acc_v[3] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[3] + d0 + 8), vv1, vp, 3));
+                                        [[fallthrough]];
+                                    case 3:
+                                        vst1q_f16(acc_v[2] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[2] + d0), vv0, vp, 2));
+                                        vst1q_f16(acc_v[2] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[2] + d0 + 8), vv1, vp, 2));
+                                        [[fallthrough]];
                                     default:
-                                        b0[1] = vfmaq_laneq_f16(b0[1], vv0, vp, 1); b1[1] = vfmaq_laneq_f16(b1[1], vv1, vp, 1);
-                                        b0[0] = vfmaq_laneq_f16(b0[0], vv0, vp, 0); b1[0] = vfmaq_laneq_f16(b1[0], vv1, vp, 0);
+                                        vst1q_f16(acc_v[1] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[1] + d0), vv0, vp, 1));
+                                        vst1q_f16(acc_v[1] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[1] + d0 + 8), vv1, vp, 1));
+                                        vst1q_f16(acc_v[0] + d0, vfmaq_laneq_f16(vld1q_f16(acc_v[0] + d0), vv0, vp, 0));
+                                        vst1q_f16(acc_v[0] + d0 + 8, vfmaq_laneq_f16(vld1q_f16(acc_v[0] + d0 + 8), vv1, vp, 0));
                                         break;
                                 }
                             }
-                            for (int u = 0; u < gh; ++u) {
-                                float * oi = reinterpret_cast<float *>(
-                                    static_cast<char *>(dst->data) + size_t(iq) * dst->nb[2] + size_t(hg + u) * dst->nb[1]) + d0;
-                                vst1q_f32(oi +  0, vcvt_f32_f16(vget_low_f16(b0[u])));
-                                vst1q_f32(oi +  4, vcvt_f32_f16(vget_high_f16(b0[u])));
-                                vst1q_f32(oi +  8, vcvt_f32_f16(vget_low_f16(b1[u])));
-                                vst1q_f32(oi + 12, vcvt_f32_f16(vget_high_f16(b1[u])));
+                        }
+                        for (int u = 0; u < gh; ++u) {
+                            float * oi = reinterpret_cast<float *>(
+                                static_cast<char *>(dst->data) + size_t(iq) * dst->nb[2] + size_t(hg + u) * dst->nb[1]);
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                float16x8_t b0 = vld1q_f16(acc_v[u] + d0);
+                                float16x8_t b1 = vld1q_f16(acc_v[u] + d0 + 8);
+                                vst1q_f32(oi + d0 +  0, vcvt_f32_f16(vget_low_f16(b0)));
+                                vst1q_f32(oi + d0 +  4, vcvt_f32_f16(vget_high_f16(b0)));
+                                vst1q_f32(oi + d0 +  8, vcvt_f32_f16(vget_low_f16(b1)));
+                                vst1q_f32(oi + d0 + 12, vcvt_f32_f16(vget_high_f16(b1)));
                             }
                         }
                     }
@@ -1748,6 +2032,9 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
 #endif
                     for (int jj = 0; jj < j_len; ++jj) {
                         const int j = j_lo + jj;
+                        if (jj + 4 < j_len) {
+                            __builtin_prefetch(k_head + size_t(j + 4) * nbk1, 0, 0);
+                        }
                         if (mu && mu[j] == 0xfc00u) {
                             s[jj] = -INFINITY;
                             continue;
@@ -1799,17 +2086,27 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                     }
                     const float inv_s = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-                    for (int d0 = 0; d0 < dv; d0 += 16) {
-                        float16x8_t b0 = vdupq_n_f16(0), b1 = vdupq_n_f16(0);
-                        for (int kjj = 0; kjj < j_len; ++kjj) {
-                            if (s[kjj] == 0.0f) {
-                                continue;
-                            }
-                            const float16_t p = static_cast<float16_t>(s[kjj] * inv_s);
-                            const float16_t * vj = reinterpret_cast<const float16_t *>(v_head + size_t(j_lo + kjj) * nbv1) + d0;
-                            b0 = vfmaq_n_f16(b0, vld1q_f16(vj), p);
-                            b1 = vfmaq_n_f16(b1, vld1q_f16(vj + 8), p);
+                    alignas(16) float16_t acc_v[512];
+                    std::memset(acc_v, 0, size_t(dv) * sizeof(float16_t));
+                    for (int kjj = 0; kjj < j_len; ++kjj) {
+                        if (kjj + 4 < j_len) {
+                            __builtin_prefetch(v_head + size_t(j_lo + kjj + 4) * nbv1, 0, 0);
                         }
+                        if (s[kjj] == 0.0f) {
+                            continue;
+                        }
+                        const float16_t p = static_cast<float16_t>(s[kjj] * inv_s);
+                        if (p == static_cast<float16_t>(0.0f)) {
+                            continue;
+                        }
+                        const float16_t * vj = reinterpret_cast<const float16_t *>(v_head + size_t(j_lo + kjj) * nbv1);
+                        for (int d0 = 0; d0 < dv; d0 += 16) {
+                            vst1q_f16(acc_v + d0, vfmaq_n_f16(vld1q_f16(acc_v + d0), vld1q_f16(vj + d0), p));
+                            vst1q_f16(acc_v + d0 + 8, vfmaq_n_f16(vld1q_f16(acc_v + d0 + 8), vld1q_f16(vj + d0 + 8), p));
+                        }
+                    }
+                    for (int d0 = 0; d0 < dv; d0 += 16) {
+                        float16x8_t b0 = vld1q_f16(acc_v + d0), b1 = vld1q_f16(acc_v + d0 + 8);
                         vst1q_f32(oi + d0 +  0, vcvt_f32_f16(vget_low_f16(b0)));
                         vst1q_f32(oi + d0 +  4, vcvt_f32_f16(vget_high_f16(b0)));
                         vst1q_f32(oi + d0 +  8, vcvt_f32_f16(vget_low_f16(b1)));
