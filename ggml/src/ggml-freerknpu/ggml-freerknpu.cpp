@@ -107,7 +107,7 @@ struct freerknpu_ctx {
     std::shared_ptr<freerknpu_device> dev;
     std::vector<ggml_fp16_t> act_buf;
     std::vector<uint16_t> fa_q, fa_k, fa_p, fa_vt;
-    std::vector<float> fa_s, fa_o, ffn_in_buf;
+    std::vector<float> fa_s, fa_o, ffn_in_buf, moe_in_buf, moe_out_buf;
     freerknpu_rope_cache rope;
 };
 
@@ -408,6 +408,97 @@ const freerknpu_weight * get_or_prepare_i8_weight_tensor(
     auto * cache = static_cast<freerknpu_buf_ctx *>(wbuf->context);
     std::unique_lock<std::mutex> weight_lock(cache->mu);
     return get_or_prepare_i8_weight_range(cache, w, row_start, n_rows);
+}
+
+bool quantize_weight_rows_i8_ptr(
+        const uint8_t * src, ggml_type type, size_t row_stride, uint32_t n, uint32_t k,
+        std::vector<int8_t> & q, std::vector<float> & scales) {
+    if (n > q.max_size() / k) {
+        return false;
+    }
+    try {
+        q.resize(size_t(n) * k);
+        scales.resize(n);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    const auto to_float = ggml_get_type_traits(type)->to_float;
+    int alloc_err = 0;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel num_threads(4) if (size_t(n) * k >= 65536) reduction(|:alloc_err)
+#endif
+    {
+        std::vector<float> row;
+        try {
+            row.resize(k);
+        } catch (const std::bad_alloc &) {
+            alloc_err = 1;
+        }
+        if (!alloc_err) {
+#ifdef GGML_USE_OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t i = 0; i < n; ++i) {
+                to_float(src + i * row_stride, row.data(), k);
+                float amax = 0.0f;
+                uint32_t j = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vmax0 = vdupq_n_f32(0.0f), vmax1 = vdupq_n_f32(0.0f);
+                for (; j + 8 <= k; j += 8) {
+                    vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(row.data() + j)));
+                    vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(row.data() + j + 4)));
+                }
+                amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+#endif
+                for (; j < k; ++j) {
+                    amax = std::max(amax, std::fabs(row[j]));
+                }
+                const float sc = amax / 127.0f;
+                const float inv = sc > 1e-30f ? 1.0f / sc : 0.0f;
+                scales[i] = sc > 1e-30f ? sc : 0.0f;
+                int8_t * dst = q.data() + i * k;
+                uint32_t p = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const float32x4_t vinv = vdupq_n_f32(inv);
+                for (; p + 16 <= k; p += 16) {
+                    int16x8_t lo = vqmovn_high_s32(
+                        vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p), vinv))),
+                        vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 4), vinv)));
+                    int16x8_t hi = vqmovn_high_s32(
+                        vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 8), vinv))),
+                        vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 12), vinv)));
+                    vst1q_s8(dst + p, vmaxq_s8(vqmovn_high_s16(vqmovn_s16(lo), hi), vdupq_n_s8(-127)));
+                }
+#endif
+                for (; p < k; ++p) {
+                    dst[p] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, std::nearbyintf(row[p] * inv))));
+                }
+            }
+        }
+    }
+    return alloc_err == 0;
+}
+
+const freerknpu_weight * get_or_prepare_i8_expert(const ggml_tensor * w, int32_t expert) {
+    ggml_backend_buffer_t wbuf = w->view_src ? w->view_src->buffer : w->buffer;
+    if (!wbuf || wbuf->buft != ggml_backend_freerknpu_buffer_type() ||
+        ggml_backend_buffer_get_usage(wbuf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    auto * cache = static_cast<freerknpu_buf_ctx *>(wbuf->context);
+    std::unique_lock<std::mutex> weight_lock(cache->mu);
+    const uint32_t n = static_cast<uint32_t>(w->ne[1]), k = static_cast<uint32_t>(w->ne[0]);
+    const uint8_t * ptr = static_cast<const uint8_t *>(w->data) + size_t(expert) * w->nb[2];
+    const size_t nbytes = size_t(n) * w->nb[1];
+    if (const freerknpu_weight * pw = find_weight_slice(cache, ptr, n, k, w->type, nbytes)) {
+        return pw;
+    }
+    std::vector<int8_t> q;
+    std::vector<float> scales;
+    if (!quantize_weight_rows_i8_ptr(ptr, w->type, w->nb[1], n, k, q, scales)) {
+        return nullptr;
+    }
+    return prepare_weight_i8_slice(cache, ptr, n, k, w->type, nbytes, q.data(), scales.data());
 }
 
 bool convert_activation_range(const float * src, ggml_fp16_t * dst, uint32_t count) {
@@ -2577,6 +2668,190 @@ static ggml_status ggml_backend_freerknpu_compute_gdn(ggml_tensor * dst) {
 }
 #endif
 
+static bool freerknpu_supports_mul_mat_id(const ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT_ID || !op->src[0] || !op->src[1] || !op->src[2]) {
+        return false;
+    }
+    if (ggml_get_src_scale(op, 0) || ggml_get_src_scale(op, 1) ||
+        ggml_prec_get_acc(op) != GGML_PREC_UNDEFINED || ggml_prec_get_src(op, 1) != GGML_PREC_UNDEFINED) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0], * a = op->src[1], * ids = op->src[2];
+    if (!is_i8_weight_type(w->type) || a->type != GGML_TYPE_F32 ||
+        ids->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w->ne[3] != 1 || a->ne[3] != 1 || op->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    const int64_t k = w->ne[0], n = w->ne[1], n_tokens = ids->ne[1];
+    // Keep single/tiny-token MoE decode on CPU; offload prefill batches to NPU.
+    if (n_tokens < 4) {
+        const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
+        if (!force || std::strcmp(force, "1") != 0) {
+            return false;
+        }
+    }
+    if (k < 1 || n < 1 || k > UINT32_MAX || n > UINT32_MAX || k % ggml_blck_size(w->type) != 0) {
+        return false;
+    }
+    if (!freerknpu_supports_matmul(1, static_cast<uint32_t>(n), static_cast<uint32_t>(k))) {
+        return false;
+    }
+    return a->ne[0] == k && op->ne[0] == n && op->ne[1] == ids->ne[0] && op->ne[2] == n_tokens &&
+           a->ne[2] == n_tokens && (a->ne[1] == 1 || a->ne[1] == ids->ne[0]) &&
+           w->nb[0] == ggml_type_size(w->type) && w->nb[1] == ggml_row_size(w->type, k) &&
+           a->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+}
+
+static bool can_batch_i8_mul_mat_id(const ggml_tensor * op) {
+    if (!freerknpu_supports_mul_mat_id(op)) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0];
+    ggml_backend_buffer_t wbuf = w->view_src ? w->view_src->buffer : w->buffer;
+    return wbuf && wbuf->buft == ggml_backend_freerknpu_buffer_type() &&
+           ggml_backend_buffer_get_usage(wbuf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static ggml_status ggml_backend_freerknpu_compute_mul_mat_id(freerknpu_ctx * ctx, ggml_tensor * op) {
+    freerknpu_device * dev = ctx->dev.get();
+    const ggml_tensor * w = op->src[0], * a = op->src[1], * ids = op->src[2];
+    const uint32_t k = static_cast<uint32_t>(w->ne[0]), n = static_cast<uint32_t>(w->ne[1]);
+    const int64_t n_as = w->ne[2], n_ids = ids->ne[0], n_tokens = ids->ne[1], na1 = a->ne[1];
+
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> exp_rows(static_cast<size_t>(n_as));
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t slot = 0; slot < n_ids; ++slot) {
+            const int32_t e = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(ids->data) + t * ids->nb[1] + slot * ids->nb[0]);
+            if (e < 0) {
+                std::memset(static_cast<char *>(op->data) + slot * op->nb[1] + t * op->nb[2],
+                            0, size_t(n) * sizeof(float));
+                continue;
+            }
+            if (e >= n_as) {
+                return GGML_STATUS_FAILED;
+            }
+            exp_rows[static_cast<size_t>(e)].emplace_back(slot, t);
+        }
+    }
+
+    for (int64_t e = 0; e < n_as; ++e) {
+        const auto & rows = exp_rows[static_cast<size_t>(e)];
+        if (rows.empty()) {
+            continue;
+        }
+        const freerknpu_weight * pw = get_or_prepare_i8_expert(w, static_cast<int32_t>(e));
+        std::vector<int8_t> q_tmp;
+        std::vector<float> s_tmp;
+        if (!pw) {
+            const uint8_t * ptr = static_cast<const uint8_t *>(w->data) + size_t(e) * w->nb[2];
+            if (!quantize_weight_rows_i8_ptr(ptr, w->type, w->nb[1], n, k, q_tmp, s_tmp)) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+        }
+        const size_t total = rows.size();
+        for (size_t off = 0; off < total; ) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(4096, total - off));
+            // Pad 2+ token expert batches to a multiple of 4 (min 8) so RK3588 uses the fast SDK path.
+            const uint32_t m_pad = (cnt >= 2 && cnt <= 4092) ? std::max<uint32_t>(8u, (cnt + 3u) & ~3u) : cnt;
+            ctx->moe_in_buf.resize(size_t(m_pad) * k);
+            ctx->moe_out_buf.resize(size_t(m_pad) * n);
+            for (uint32_t r = 0; r < cnt; ++r) {
+                const int64_t slot = rows[off + r].first, t = rows[off + r].second;
+                const char * src_r = static_cast<const char *>(a->data) + (slot % na1) * a->nb[1] + t * a->nb[2];
+                std::memcpy(ctx->moe_in_buf.data() + size_t(r) * k, src_r, size_t(k) * sizeof(float));
+            }
+            if (m_pad > cnt) {
+                std::memset(ctx->moe_in_buf.data() + size_t(cnt) * k, 0, size_t(m_pad - cnt) * k * sizeof(float));
+            }
+            const int rc = pw
+                ? freerknpu_matmul_prepared_i8(dev, m_pad, ctx->moe_in_buf.data(), pw, ctx->moe_out_buf.data())
+                : freerknpu_matmul_i8(dev, m_pad, n, k, ctx->moe_in_buf.data(), q_tmp.data(), s_tmp.data(),
+                                      ctx->moe_out_buf.data());
+            if (rc != 0) {
+                GGML_LOG_ERROR("FreeRKNPU: mul_mat_id failed (%d)\n", rc);
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t r = 0; r < cnt; ++r) {
+                const int64_t slot = rows[off + r].first, t = rows[off + r].second;
+                char * dst_r = static_cast<char *>(op->data) + slot * op->nb[1] + t * op->nb[2];
+                std::memcpy(dst_r, ctx->moe_out_buf.data() + size_t(r) * n, size_t(n) * sizeof(float));
+            }
+            off += cnt;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
+        freerknpu_ctx * ctx, ggml_tensor * op_g, ggml_tensor * op_u, ggml_tensor * op_d, int glu_op) {
+    freerknpu_device * dev = ctx->dev.get();
+    const ggml_tensor * wg = op_g->src[0], * wu = op_u->src[0], * wd = op_d->src[0];
+    const ggml_tensor * a = op_g->src[1], * ids = op_g->src[2];
+    const uint32_t k_in = static_cast<uint32_t>(wg->ne[0]), n_out = static_cast<uint32_t>(wd->ne[1]);
+    const int64_t n_as = wg->ne[2], n_ids = ids->ne[0], n_tokens = ids->ne[1], na1 = a->ne[1];
+
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> exp_rows(static_cast<size_t>(n_as));
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t slot = 0; slot < n_ids; ++slot) {
+            const int32_t e = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(ids->data) + t * ids->nb[1] + slot * ids->nb[0]);
+            if (e < 0) {
+                std::memset(static_cast<char *>(op_d->data) + slot * op_d->nb[1] + t * op_d->nb[2],
+                            0, size_t(n_out) * sizeof(float));
+                continue;
+            }
+            if (e >= n_as) {
+                return GGML_STATUS_FAILED;
+            }
+            exp_rows[static_cast<size_t>(e)].emplace_back(slot, t);
+        }
+    }
+
+    for (int64_t e = 0; e < n_as; ++e) {
+        const auto & rows = exp_rows[static_cast<size_t>(e)];
+        if (rows.empty()) {
+            continue;
+        }
+        const freerknpu_weight * pw_g = get_or_prepare_i8_expert(wg, static_cast<int32_t>(e));
+        const freerknpu_weight * pw_u = get_or_prepare_i8_expert(wu, static_cast<int32_t>(e));
+        const freerknpu_weight * pw_d = get_or_prepare_i8_expert(wd, static_cast<int32_t>(e));
+        if (!pw_g || !pw_u || !pw_d) {
+            return GGML_STATUS_FAILED;
+        }
+        const size_t total = rows.size();
+        for (size_t off = 0; off < total; ) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(4096, total - off));
+            const uint32_t m_pad = (cnt >= 2 && cnt <= 4092) ? std::max<uint32_t>(8u, (cnt + 3u) & ~3u) : cnt;
+            ctx->moe_in_buf.resize(size_t(m_pad) * k_in);
+            ctx->moe_out_buf.resize(size_t(m_pad) * n_out);
+            for (uint32_t r = 0; r < cnt; ++r) {
+                const int64_t slot = rows[off + r].first, t = rows[off + r].second;
+                const char * src_r = static_cast<const char *>(a->data) + (slot % na1) * a->nb[1] + t * a->nb[2];
+                std::memcpy(ctx->moe_in_buf.data() + size_t(r) * k_in, src_r, size_t(k_in) * sizeof(float));
+            }
+            if (m_pad > cnt) {
+                std::memset(ctx->moe_in_buf.data() + size_t(cnt) * k_in, 0, size_t(m_pad - cnt) * k_in * sizeof(float));
+            }
+            const int rc = freerknpu_ffn_glu_i8(
+                dev, m_pad, ctx->moe_in_buf.data(), pw_g, pw_u, pw_d, glu_op, ctx->moe_out_buf.data());
+            if (rc != 0) {
+                GGML_LOG_ERROR("FreeRKNPU: fused moe ffn glu failed (%d)\n", rc);
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t r = 0; r < cnt; ++r) {
+                const int64_t slot = rows[off + r].first, t = rows[off + r].second;
+                char * dst_r = static_cast<char *>(op_d->data) + slot * op_d->nb[1] + t * op_d->nb[2];
+                std::memcpy(dst_r, ctx->moe_out_buf.data() + size_t(r) * n_out, size_t(n_out) * sizeof(float));
+            }
+            off += cnt;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static ggml_status ggml_backend_freerknpu_compute_ffn_glu(
         freerknpu_ctx * ctx, ggml_tensor * op_g, ggml_tensor * op_u, ggml_tensor * op_d, int glu_op) {
     freerknpu_device * dev = ctx->dev.get();
@@ -2693,6 +2968,8 @@ static ggml_status ggml_backend_freerknpu_exec_single(freerknpu_ctx * ctx, ggml_
 #endif
         case GGML_OP_MUL_MAT:
             return ggml_backend_freerknpu_compute_mul_mat(ctx, op);
+        case GGML_OP_MUL_MAT_ID:
+            return ggml_backend_freerknpu_compute_mul_mat_id(ctx, op);
         default:
             GGML_LOG_ERROR("FreeRKNPU: unsupported op %s\n", ggml_op_name(op->op));
             return GGML_STATUS_FAILED;
@@ -2741,6 +3018,37 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             }
         }
 #endif
+        // Match fused MoE GLU FFN: mul_mat_id(w_g) + mul_mat_id(w_u) -> glu(gate, up) -> mul_mat_id(w_d).
+        if (op->op == GGML_OP_MUL_MAT_ID && i + 3 < graph->n_nodes && can_batch_i8_mul_mat_id(op)) {
+            ggml_tensor * op1 = graph->nodes[i + 1];
+            ggml_tensor * op2 = graph->nodes[i + 2];
+            ggml_tensor * op3 = graph->nodes[i + 3];
+            if (op1->op == GGML_OP_MUL_MAT_ID && (op1->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                op2->op == GGML_OP_GLU && (op2->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                op3->op == GGML_OP_MUL_MAT_ID && (op3->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                op1->src[1]->data == op->src[1]->data && ggml_are_same_shape(op1->src[1], op->src[1]) &&
+                op1->src[2] == op->src[2] && op3->src[2] == op->src[2] &&
+                op->src[0]->ne[1] == op1->src[0]->ne[1] && op->src[0]->ne[2] == op1->src[0]->ne[2] &&
+                op->src[0]->ne[2] == op3->src[0]->ne[2] && op3->src[0]->ne[0] == op->src[0]->ne[1] &&
+                freerknpu_supports_glu(op2) && op2->src[1] != nullptr &&
+                ((op2->src[0] == op && op2->src[1] == op1) || (op2->src[0] == op1 && op2->src[1] == op)) &&
+                op3->src[1] == op2 &&
+                can_batch_i8_mul_mat_id(op1) && can_batch_i8_mul_mat_id(op3) &&
+                !tensor_used_after(graph, i + 2, op) &&
+                !tensor_used_after(graph, i + 2, op1) &&
+                !tensor_used_after(graph, i + 3, op2)) {
+                ggml_tensor * op_g = (op2->src[0] == op) ? op : op1;
+                ggml_tensor * op_u = (op2->src[0] == op) ? op1 : op;
+                const int glu_op = ggml_get_glu_op(op2) == GGML_GLU_OP_GEGLU
+                    ? FREERKNPU_GLU_GEGLU : FREERKNPU_GLU_SWIGLU;
+                const ggml_status status = ggml_backend_freerknpu_compute_moe_ffn_glu(ctx, op_g, op_u, op3, glu_op);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                i += 3;
+                continue;
+            }
+        }
         if (op->op != GGML_OP_MUL_MAT) {
             const ggml_status status = ggml_backend_freerknpu_exec_single(ctx, op);
             if (status != GGML_STATUS_SUCCESS) {
@@ -2994,7 +3302,7 @@ static void ggml_backend_freerknpu_device_get_props(ggml_backend_dev_t dev, ggml
 static ggml_backend_t ggml_backend_freerknpu_device_init_backend(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x36, 0x33, 0xe3, 0x97, 0x4d, 0x23, 0x48, 0x20, 0x81, 0x6e, 0x6b, 0xec, 0x86, 0xa2, 0x70, 0x50 };
     auto device = acquire_device();
-    auto * ctx = device ? new (std::nothrow) freerknpu_ctx { std::move(device), {}, {}, {}, {}, {}, {}, {}, {}, {} } : nullptr;
+    auto * ctx = device ? new (std::nothrow) freerknpu_ctx { std::move(device), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} } : nullptr;
     if (!ctx) {
         return nullptr;
     }
@@ -3024,6 +3332,8 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
             return true;
         case GGML_OP_MUL_MAT:
             return freerknpu_supports_mul_mat(op);
+        case GGML_OP_MUL_MAT_ID:
+            return freerknpu_supports_mul_mat_id(op);
         case GGML_OP_GLU:
             return freerknpu_supports_glu(op);
 #if defined(__aarch64__) && defined(__ARM_NEON)
