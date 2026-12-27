@@ -1577,6 +1577,257 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
     }
     return GGML_STATUS_SUCCESS;
 }
+
+static bool freerknpu_supports_l2_norm(const ggml_tensor * op) {
+    if (op->op != GGML_OP_L2_NORM || op->type != GGML_TYPE_F32 || !op->src[0] || op->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    return op->src[0]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_l2_norm(ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    float eps = 0.0f;
+    std::memcpy(&eps, dst->op_params, sizeof(float));
+    const int64_t ne0 = src->ne[0], ne1 = src->ne[1], ne2 = src->ne[2], ne3 = src->ne[3];
+    const size_t nb01 = src->nb[1], nb02 = src->nb[2], nb03 = src->nb[3];
+    const size_t nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int nw = (n_rows * ne0 >= 16384) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t r0 = n_rows * tid / n_w;
+        const int64_t r1 = n_rows * (tid + 1) / n_w;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i1 = r % ne1;
+            const int64_t i2 = (r / ne1) % ne2;
+            const int64_t i3 = r / (ne1 * ne2);
+            const float * x = reinterpret_cast<const float *>(
+                static_cast<const char *>(src->data) + i1 * nb01 + i2 * nb02 + i3 * nb03);
+            float * y = reinterpret_cast<float *>(
+                static_cast<char *>(dst->data) + i1 * nb1 + i2 * nb2 + i3 * nb3);
+            float32x4_t vs0 = vdupq_n_f32(0.0f), vs1 = vdupq_n_f32(0.0f);
+            int64_t i = 0;
+            for (; i + 8 <= ne0; i += 8) {
+                float32x4_t a = vld1q_f32(x + i), b = vld1q_f32(x + i + 4);
+                vs0 = vfmaq_f32(vs0, a, a);
+                vs1 = vfmaq_f32(vs1, b, b);
+            }
+            float sum = vaddvq_f32(vaddq_f32(vs0, vs1));
+            for (; i < ne0; ++i) {
+                sum += x[i] * x[i];
+            }
+            const float scale = 1.0f / std::fmax(std::sqrt(sum), eps);
+            const float32x4_t vsc = vdupq_n_f32(scale);
+            i = 0;
+            for (; i + 8 <= ne0; i += 8) {
+                vst1q_f32(y + i,     vmulq_f32(vld1q_f32(x + i),     vsc));
+                vst1q_f32(y + i + 4, vmulq_f32(vld1q_f32(x + i + 4), vsc));
+            }
+            for (; i < ne0; ++i) {
+                y[i] = x[i] * scale;
+            }
+        }
+    };
+
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_gdn(const ggml_tensor * op) {
+    if (op->op != GGML_OP_GATED_DELTA_NET || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3] || !op->src[4] || !op->src[5]) {
+        return false;
+    }
+    if (op->src[6] != nullptr || ggml_get_op_params_i32(op, 0) != 1) {
+        return false;
+    }
+    for (int s = 0; s < 6; ++s) {
+        if (op->src[s]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    const ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2];
+    const ggml_tensor * g = op->src[3], * b = op->src[4], * st = op->src[5];
+    const int64_t s_v = v->ne[0];
+    if (s_v < 16 || (s_v & 3) != 0 || s_v > 256) {
+        return false;
+    }
+    if (g->ne[0] != 1 || b->ne[0] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) || !ggml_is_contiguous_rows(v)) {
+        return false;
+    }
+    return ggml_is_contiguous(g) && ggml_is_contiguous(b) && ggml_is_contiguous(st);
+}
+
+// L1-tiled 4-row-outer / token-inner NEON GatedDeltaNet: keeps 4 state rows (2 KB) L1D-resident across tokens.
+static ggml_status ggml_backend_freerknpu_compute_gdn(ggml_tensor * dst) {
+    const ggml_tensor * src_q = dst->src[0], * src_k = dst->src[1], * src_v = dst->src[2];
+    const ggml_tensor * src_g = dst->src[3], * src_beta = dst->src[4], * src_state = dst->src[5];
+    const int64_t s_v = src_v->ne[0], n_h = src_v->ne[1], n_tokens = src_v->ne[2], n_seqs = src_v->ne[3];
+    const int64_t neq1 = src_q->ne[1], nek1 = src_k->ne[1];
+    const int64_t rq3 = n_seqs / src_q->ne[3], rk3 = n_seqs / src_k->ne[3];
+    const size_t nbq1 = src_q->nb[1], nbq2 = src_q->nb[2], nbq3 = src_q->nb[3];
+    const size_t nbk1 = src_k->nb[1], nbk2 = src_k->nb[2], nbk3 = src_k->nb[3];
+    const size_t nbv1 = src_v->nb[1], nbv2 = src_v->nb[2], nbv3 = src_v->nb[3];
+    const size_t nbg1 = src_g->nb[1], nbg2 = src_g->nb[2], nbg3 = src_g->nb[3];
+    const size_t nbb1 = src_beta->nb[1], nbb2 = src_beta->nb[2], nbb3 = src_beta->nb[3];
+    const int64_t state_seq_stride = static_cast<int64_t>(src_state->nb[3] / sizeof(float));
+    const float * state_in_base = static_cast<const float *>(src_state->data);
+    float * attn_out_base = static_cast<float *>(dst->data);
+    float * state_out_base = attn_out_base + s_v * n_h * n_tokens * n_seqs;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(s_v));
+    const int64_t total_heads = n_h * n_seqs;
+    const int nw = total_heads > 1 ? std::min(4, static_cast<int>(total_heads)) : 1;
+
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t ir0 = total_heads * tid / n_w;
+        const int64_t ir1 = total_heads * (tid + 1) / n_w;
+        std::vector<float> decay_v, beta_v, q_loc, k_loc, v_loc;
+        alignas(16) float sbuf[4][256];
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t iv1 = ir % n_h, iv3 = ir / n_h;
+            const int64_t iq1 = iv1 % neq1, ik1 = iv1 % nek1;
+            const int64_t iq3 = iv3 / rq3, ik3 = iv3 / rk3;
+            const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * s_v * s_v;
+            float * s_out = state_out_base + (iv3 * n_h + iv1) * s_v * s_v;
+            float * attn0 = attn_out_base + (iv3 * n_tokens * n_h + iv1) * s_v;
+            const char * q_h = static_cast<const char *>(src_q->data) + iq3 * nbq3 + iq1 * nbq1;
+            const char * k_h = static_cast<const char *>(src_k->data) + ik3 * nbk3 + ik1 * nbk1;
+            const char * v_h = static_cast<const char *>(src_v->data) + iv3 * nbv3 + iv1 * nbv1;
+            const char * g_h = static_cast<const char *>(src_g->data) + iv3 * nbg3 + iv1 * nbg1;
+            const char * b_h = static_cast<const char *>(src_beta->data) + iv3 * nbb3 + iv1 * nbb1;
+
+            if (n_tokens == 1) {
+                const float * q_d = reinterpret_cast<const float *>(q_h);
+                const float * k_d = reinterpret_cast<const float *>(k_h);
+                const float * v_d = reinterpret_cast<const float *>(v_h);
+                const float dc = std::exp(*reinterpret_cast<const float *>(g_h));
+                const float bt = *reinterpret_cast<const float *>(b_h);
+                const float32x4_t vdc = vdupq_n_f32(dc);
+                for (int64_t j = 0; j < s_v; j += 4) {
+                    const float * r0 = s_in + (j + 0) * s_v, * r1 = s_in + (j + 1) * s_v;
+                    const float * r2 = s_in + (j + 2) * s_v, * r3 = s_in + (j + 3) * s_v;
+                    float32x4_t p0 = vdupq_n_f32(0), p1 = vdupq_n_f32(0), p2 = vdupq_n_f32(0), p3 = vdupq_n_f32(0);
+                    for (int64_t i = 0; i < s_v; i += 4) {
+                        const float32x4_t vk = vld1q_f32(k_d + i);
+                        p0 = vfmaq_f32(p0, vld1q_f32(r0 + i), vk);
+                        p1 = vfmaq_f32(p1, vld1q_f32(r1 + i), vk);
+                        p2 = vfmaq_f32(p2, vld1q_f32(r2 + i), vk);
+                        p3 = vfmaq_f32(p3, vld1q_f32(r3 + i), vk);
+                    }
+                    const float32x4_t vd0 = vdupq_n_f32((v_d[j + 0] - vaddvq_f32(p0) * dc) * bt);
+                    const float32x4_t vd1 = vdupq_n_f32((v_d[j + 1] - vaddvq_f32(p1) * dc) * bt);
+                    const float32x4_t vd2 = vdupq_n_f32((v_d[j + 2] - vaddvq_f32(p2) * dc) * bt);
+                    const float32x4_t vd3 = vdupq_n_f32((v_d[j + 3] - vaddvq_f32(p3) * dc) * bt);
+                    float * w0 = s_out + (j + 0) * s_v, * w1 = s_out + (j + 1) * s_v;
+                    float * w2 = s_out + (j + 2) * s_v, * w3 = s_out + (j + 3) * s_v;
+                    float32x4_t o0 = vdupq_n_f32(0), o1 = vdupq_n_f32(0), o2 = vdupq_n_f32(0), o3 = vdupq_n_f32(0);
+                    for (int64_t i = 0; i < s_v; i += 4) {
+                        const float32x4_t vk = vld1q_f32(k_d + i), vq = vld1q_f32(q_d + i);
+                        float32x4_t u0 = vfmaq_f32(vmulq_f32(vld1q_f32(r0 + i), vdc), vk, vd0);
+                        float32x4_t u1 = vfmaq_f32(vmulq_f32(vld1q_f32(r1 + i), vdc), vk, vd1);
+                        float32x4_t u2 = vfmaq_f32(vmulq_f32(vld1q_f32(r2 + i), vdc), vk, vd2);
+                        float32x4_t u3 = vfmaq_f32(vmulq_f32(vld1q_f32(r3 + i), vdc), vk, vd3);
+                        vst1q_f32(w0 + i, u0); vst1q_f32(w1 + i, u1);
+                        vst1q_f32(w2 + i, u2); vst1q_f32(w3 + i, u3);
+                        o0 = vfmaq_f32(o0, u0, vq); o1 = vfmaq_f32(o1, u1, vq);
+                        o2 = vfmaq_f32(o2, u2, vq); o3 = vfmaq_f32(o3, u3, vq);
+                    }
+                    attn0[j + 0] = vaddvq_f32(o0) * scale;
+                    attn0[j + 1] = vaddvq_f32(o1) * scale;
+                    attn0[j + 2] = vaddvq_f32(o2) * scale;
+                    attn0[j + 3] = vaddvq_f32(o3) * scale;
+                }
+                continue;
+            }
+
+            decay_v.resize(size_t(n_tokens));
+            beta_v.resize(size_t(n_tokens));
+            q_loc.resize(size_t(n_tokens) * s_v);
+            k_loc.resize(size_t(n_tokens) * s_v);
+            v_loc.resize(size_t(n_tokens) * s_v);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                decay_v[t] = std::exp(*reinterpret_cast<const float *>(g_h + t * nbg2));
+                beta_v[t] = *reinterpret_cast<const float *>(b_h + t * nbb2);
+                std::memcpy(q_loc.data() + t * s_v, q_h + t * nbq2, size_t(s_v) * sizeof(float));
+                std::memcpy(k_loc.data() + t * s_v, k_h + t * nbk2, size_t(s_v) * sizeof(float));
+                std::memcpy(v_loc.data() + t * s_v, v_h + t * nbv2, size_t(s_v) * sizeof(float));
+            }
+            for (int64_t j = 0; j < s_v; j += 4) {
+                for (int r = 0; r < 4; ++r) {
+                    std::memcpy(sbuf[r], s_in + (j + r) * s_v, size_t(s_v) * sizeof(float));
+                }
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    const float * q_d = q_loc.data() + t * s_v;
+                    const float * k_d = k_loc.data() + t * s_v;
+                    const float * v_d = v_loc.data() + t * s_v;
+                    const float dc = decay_v[t], bt = beta_v[t];
+                    const float32x4_t vdc = vdupq_n_f32(dc);
+                    float32x4_t p0 = vdupq_n_f32(0), p1 = vdupq_n_f32(0), p2 = vdupq_n_f32(0), p3 = vdupq_n_f32(0);
+                    for (int64_t i = 0; i < s_v; i += 4) {
+                        const float32x4_t vk = vld1q_f32(k_d + i);
+                        p0 = vfmaq_f32(p0, vld1q_f32(sbuf[0] + i), vk);
+                        p1 = vfmaq_f32(p1, vld1q_f32(sbuf[1] + i), vk);
+                        p2 = vfmaq_f32(p2, vld1q_f32(sbuf[2] + i), vk);
+                        p3 = vfmaq_f32(p3, vld1q_f32(sbuf[3] + i), vk);
+                    }
+                    const float32x4_t vd0 = vdupq_n_f32((v_d[j + 0] - vaddvq_f32(p0) * dc) * bt);
+                    const float32x4_t vd1 = vdupq_n_f32((v_d[j + 1] - vaddvq_f32(p1) * dc) * bt);
+                    const float32x4_t vd2 = vdupq_n_f32((v_d[j + 2] - vaddvq_f32(p2) * dc) * bt);
+                    const float32x4_t vd3 = vdupq_n_f32((v_d[j + 3] - vaddvq_f32(p3) * dc) * bt);
+                    float32x4_t o0 = vdupq_n_f32(0), o1 = vdupq_n_f32(0), o2 = vdupq_n_f32(0), o3 = vdupq_n_f32(0);
+                    for (int64_t i = 0; i < s_v; i += 4) {
+                        const float32x4_t vk = vld1q_f32(k_d + i), vq = vld1q_f32(q_d + i);
+                        float32x4_t u0 = vfmaq_f32(vmulq_f32(vld1q_f32(sbuf[0] + i), vdc), vk, vd0);
+                        float32x4_t u1 = vfmaq_f32(vmulq_f32(vld1q_f32(sbuf[1] + i), vdc), vk, vd1);
+                        float32x4_t u2 = vfmaq_f32(vmulq_f32(vld1q_f32(sbuf[2] + i), vdc), vk, vd2);
+                        float32x4_t u3 = vfmaq_f32(vmulq_f32(vld1q_f32(sbuf[3] + i), vdc), vk, vd3);
+                        vst1q_f32(sbuf[0] + i, u0); vst1q_f32(sbuf[1] + i, u1);
+                        vst1q_f32(sbuf[2] + i, u2); vst1q_f32(sbuf[3] + i, u3);
+                        o0 = vfmaq_f32(o0, u0, vq); o1 = vfmaq_f32(o1, u1, vq);
+                        o2 = vfmaq_f32(o2, u2, vq); o3 = vfmaq_f32(o3, u3, vq);
+                    }
+                    float * ao = attn0 + t * s_v * n_h + j;
+                    ao[0] = vaddvq_f32(o0) * scale;
+                    ao[1] = vaddvq_f32(o1) * scale;
+                    ao[2] = vaddvq_f32(o2) * scale;
+                    ao[3] = vaddvq_f32(o3) * scale;
+                }
+                for (int r = 0; r < 4; ++r) {
+                    std::memcpy(s_out + (j + r) * s_v, sbuf[r], size_t(s_v) * sizeof(float));
+                }
+            }
+        }
+    };
+
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
 #endif
 
 static ggml_status ggml_backend_freerknpu_compute_ffn_swiglu(
@@ -1650,6 +1901,20 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
 #if defined(__aarch64__) && defined(__ARM_NEON)
             case GGML_OP_FLASH_ATTN_EXT: {
                 const ggml_status status = ggml_backend_freerknpu_compute_flash_attn(ctx, op);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                break;
+            }
+            case GGML_OP_L2_NORM: {
+                const ggml_status status = ggml_backend_freerknpu_compute_l2_norm(op);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                break;
+            }
+            case GGML_OP_GATED_DELTA_NET: {
+                const ggml_status status = ggml_backend_freerknpu_compute_gdn(op);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
@@ -1833,6 +2098,10 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
 #if defined(__aarch64__) && defined(__ARM_NEON)
         case GGML_OP_FLASH_ATTN_EXT:
             return freerknpu_supports_flash_attn(op);
+        case GGML_OP_L2_NORM:
+            return freerknpu_supports_l2_norm(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return freerknpu_supports_gdn(op);
 #endif
         default:
             return false;
