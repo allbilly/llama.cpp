@@ -2673,7 +2673,168 @@ static bool freerknpu_supports_gdn(const ggml_tensor * op) {
     return ggml_is_contiguous(g) && ggml_is_contiguous(b) && ggml_is_contiguous(st);
 }
 
-// L1-tiled 4-row-outer / token-inner NEON GatedDeltaNet: keeps 4 state rows (2 KB) L1D-resident across tokens.
+// 4x4 NEON transpose; requires rows and cols to be multiples of 4.
+static void gdn_transpose_f32(const float * src, int64_t src_ld, float * dst, int64_t dst_ld,
+                              int64_t rows, int64_t cols) {
+    for (int64_t i = 0; i < rows; i += 4) {
+        for (int64_t j = 0; j < cols; j += 4) {
+            float32x4_t r0 = vld1q_f32(src + (i + 0) * src_ld + j);
+            float32x4_t r1 = vld1q_f32(src + (i + 1) * src_ld + j);
+            float32x4_t r2 = vld1q_f32(src + (i + 2) * src_ld + j);
+            float32x4_t r3 = vld1q_f32(src + (i + 3) * src_ld + j);
+            float32x4_t t0 = vtrn1q_f32(r0, r1);
+            float32x4_t t1 = vtrn2q_f32(r0, r1);
+            float32x4_t t2 = vtrn1q_f32(r2, r3);
+            float32x4_t t3 = vtrn2q_f32(r2, r3);
+            vst1q_f32(dst + (j + 0) * dst_ld + i,
+                      vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+            vst1q_f32(dst + (j + 1) * dst_ld + i,
+                      vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+            vst1q_f32(dst + (j + 2) * dst_ld + i,
+                      vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+            vst1q_f32(dst + (j + 3) * dst_ld + i,
+                      vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+        }
+    }
+}
+
+// 4x8 FP32 NEON GEMM: C[M, N] = beta_c * C[M, N] + alpha * A[M, K] @ B[K, N].
+// Requires M, N, K multiples of 4.
+static void gdn_gemm_nn(int64_t M, int64_t N, int64_t K,
+                        const float * A, int64_t lda,
+                        const float * B, int64_t ldb,
+                        float * C, int64_t ldc,
+                        float alpha, float beta_c,
+                        bool lower_tri_out, bool lower_tri_a) {
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    const float32x4_t vbeta = vdupq_n_f32(beta_c);
+    int64_t j = 0;
+    for (; j + 8 <= N; j += 8) {
+        const int64_t i_start = lower_tri_out ? j : 0;
+        for (int64_t i = i_start; i < M; i += 4) {
+            const float * a0 = A + (i + 0) * lda;
+            const float * a1 = A + (i + 1) * lda;
+            const float * a2 = A + (i + 2) * lda;
+            const float * a3 = A + (i + 3) * lda;
+            const int64_t k_end = lower_tri_a ? std::min<int64_t>(K, i + 4) : K;
+            float32x4_t c00 = vdupq_n_f32(0), c01 = vdupq_n_f32(0);
+            float32x4_t c10 = vdupq_n_f32(0), c11 = vdupq_n_f32(0);
+            float32x4_t c20 = vdupq_n_f32(0), c21 = vdupq_n_f32(0);
+            float32x4_t c30 = vdupq_n_f32(0), c31 = vdupq_n_f32(0);
+            for (int64_t k = 0; k < k_end; k += 4) {
+                const float32x4_t va0 = vld1q_f32(a0 + k);
+                const float32x4_t va1 = vld1q_f32(a1 + k);
+                const float32x4_t va2 = vld1q_f32(a2 + k);
+                const float32x4_t va3 = vld1q_f32(a3 + k);
+                const float * bk0 = B + (k + 0) * ldb + j;
+                const float * bk1 = B + (k + 1) * ldb + j;
+                const float * bk2 = B + (k + 2) * ldb + j;
+                const float * bk3 = B + (k + 3) * ldb + j;
+                float32x4_t b0, b1;
+                b0 = vld1q_f32(bk0); b1 = vld1q_f32(bk0 + 4);
+                c00 = vfmaq_laneq_f32(c00, b0, va0, 0); c01 = vfmaq_laneq_f32(c01, b1, va0, 0);
+                c10 = vfmaq_laneq_f32(c10, b0, va1, 0); c11 = vfmaq_laneq_f32(c11, b1, va1, 0);
+                c20 = vfmaq_laneq_f32(c20, b0, va2, 0); c21 = vfmaq_laneq_f32(c21, b1, va2, 0);
+                c30 = vfmaq_laneq_f32(c30, b0, va3, 0); c31 = vfmaq_laneq_f32(c31, b1, va3, 0);
+                b0 = vld1q_f32(bk1); b1 = vld1q_f32(bk1 + 4);
+                c00 = vfmaq_laneq_f32(c00, b0, va0, 1); c01 = vfmaq_laneq_f32(c01, b1, va0, 1);
+                c10 = vfmaq_laneq_f32(c10, b0, va1, 1); c11 = vfmaq_laneq_f32(c11, b1, va1, 1);
+                c20 = vfmaq_laneq_f32(c20, b0, va2, 1); c21 = vfmaq_laneq_f32(c21, b1, va2, 1);
+                c30 = vfmaq_laneq_f32(c30, b0, va3, 1); c31 = vfmaq_laneq_f32(c31, b1, va3, 1);
+                b0 = vld1q_f32(bk2); b1 = vld1q_f32(bk2 + 4);
+                c00 = vfmaq_laneq_f32(c00, b0, va0, 2); c01 = vfmaq_laneq_f32(c01, b1, va0, 2);
+                c10 = vfmaq_laneq_f32(c10, b0, va1, 2); c11 = vfmaq_laneq_f32(c11, b1, va1, 2);
+                c20 = vfmaq_laneq_f32(c20, b0, va2, 2); c21 = vfmaq_laneq_f32(c21, b1, va2, 2);
+                c30 = vfmaq_laneq_f32(c30, b0, va3, 2); c31 = vfmaq_laneq_f32(c31, b1, va3, 2);
+                b0 = vld1q_f32(bk3); b1 = vld1q_f32(bk3 + 4);
+                c00 = vfmaq_laneq_f32(c00, b0, va0, 3); c01 = vfmaq_laneq_f32(c01, b1, va0, 3);
+                c10 = vfmaq_laneq_f32(c10, b0, va1, 3); c11 = vfmaq_laneq_f32(c11, b1, va1, 3);
+                c20 = vfmaq_laneq_f32(c20, b0, va2, 3); c21 = vfmaq_laneq_f32(c21, b1, va2, 3);
+                c30 = vfmaq_laneq_f32(c30, b0, va3, 3); c31 = vfmaq_laneq_f32(c31, b1, va3, 3);
+            }
+            float * d0 = C + (i + 0) * ldc + j;
+            float * d1 = C + (i + 1) * ldc + j;
+            float * d2 = C + (i + 2) * ldc + j;
+            float * d3 = C + (i + 3) * ldc + j;
+            if (beta_c == 0.0f && alpha == 1.0f) {
+                vst1q_f32(d0, c00); vst1q_f32(d0 + 4, c01);
+                vst1q_f32(d1, c10); vst1q_f32(d1 + 4, c11);
+                vst1q_f32(d2, c20); vst1q_f32(d2 + 4, c21);
+                vst1q_f32(d3, c30); vst1q_f32(d3 + 4, c31);
+            } else if (beta_c == 1.0f && alpha == -1.0f) {
+                vst1q_f32(d0, vsubq_f32(vld1q_f32(d0), c00)); vst1q_f32(d0 + 4, vsubq_f32(vld1q_f32(d0 + 4), c01));
+                vst1q_f32(d1, vsubq_f32(vld1q_f32(d1), c10)); vst1q_f32(d1 + 4, vsubq_f32(vld1q_f32(d1 + 4), c11));
+                vst1q_f32(d2, vsubq_f32(vld1q_f32(d2), c20)); vst1q_f32(d2 + 4, vsubq_f32(vld1q_f32(d2 + 4), c21));
+                vst1q_f32(d3, vsubq_f32(vld1q_f32(d3), c30)); vst1q_f32(d3 + 4, vsubq_f32(vld1q_f32(d3 + 4), c31));
+            } else if (beta_c == 0.0f) {
+                vst1q_f32(d0, vmulq_f32(c00, valpha)); vst1q_f32(d0 + 4, vmulq_f32(c01, valpha));
+                vst1q_f32(d1, vmulq_f32(c10, valpha)); vst1q_f32(d1 + 4, vmulq_f32(c11, valpha));
+                vst1q_f32(d2, vmulq_f32(c20, valpha)); vst1q_f32(d2 + 4, vmulq_f32(c21, valpha));
+                vst1q_f32(d3, vmulq_f32(c30, valpha)); vst1q_f32(d3 + 4, vmulq_f32(c31, valpha));
+            } else {
+                vst1q_f32(d0, vfmaq_f32(vmulq_f32(vld1q_f32(d0), vbeta), c00, valpha));
+                vst1q_f32(d0 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(d0 + 4), vbeta), c01, valpha));
+                vst1q_f32(d1, vfmaq_f32(vmulq_f32(vld1q_f32(d1), vbeta), c10, valpha));
+                vst1q_f32(d1 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(d1 + 4), vbeta), c11, valpha));
+                vst1q_f32(d2, vfmaq_f32(vmulq_f32(vld1q_f32(d2), vbeta), c20, valpha));
+                vst1q_f32(d2 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(d2 + 4), vbeta), c21, valpha));
+                vst1q_f32(d3, vfmaq_f32(vmulq_f32(vld1q_f32(d3), vbeta), c30, valpha));
+                vst1q_f32(d3 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(d3 + 4), vbeta), c31, valpha));
+            }
+        }
+    }
+    if (j < N) {
+        const int64_t i_start = lower_tri_out ? j : 0;
+        for (int64_t i = i_start; i < M; i += 4) {
+            const float * a0 = A + (i + 0) * lda;
+            const float * a1 = A + (i + 1) * lda;
+            const float * a2 = A + (i + 2) * lda;
+            const float * a3 = A + (i + 3) * lda;
+            const int64_t k_end = lower_tri_a ? std::min<int64_t>(K, i + 4) : K;
+            float32x4_t c0 = vdupq_n_f32(0), c1 = vdupq_n_f32(0), c2 = vdupq_n_f32(0), c3 = vdupq_n_f32(0);
+            for (int64_t k = 0; k < k_end; k += 4) {
+                const float32x4_t va0 = vld1q_f32(a0 + k);
+                const float32x4_t va1 = vld1q_f32(a1 + k);
+                const float32x4_t va2 = vld1q_f32(a2 + k);
+                const float32x4_t va3 = vld1q_f32(a3 + k);
+                float32x4_t b0;
+                b0 = vld1q_f32(B + (k + 0) * ldb + j);
+                c0 = vfmaq_laneq_f32(c0, b0, va0, 0); c1 = vfmaq_laneq_f32(c1, b0, va1, 0);
+                c2 = vfmaq_laneq_f32(c2, b0, va2, 0); c3 = vfmaq_laneq_f32(c3, b0, va3, 0);
+                b0 = vld1q_f32(B + (k + 1) * ldb + j);
+                c0 = vfmaq_laneq_f32(c0, b0, va0, 1); c1 = vfmaq_laneq_f32(c1, b0, va1, 1);
+                c2 = vfmaq_laneq_f32(c2, b0, va2, 1); c3 = vfmaq_laneq_f32(c3, b0, va3, 1);
+                b0 = vld1q_f32(B + (k + 2) * ldb + j);
+                c0 = vfmaq_laneq_f32(c0, b0, va0, 2); c1 = vfmaq_laneq_f32(c1, b0, va1, 2);
+                c2 = vfmaq_laneq_f32(c2, b0, va2, 2); c3 = vfmaq_laneq_f32(c3, b0, va3, 2);
+                b0 = vld1q_f32(B + (k + 3) * ldb + j);
+                c0 = vfmaq_laneq_f32(c0, b0, va0, 3); c1 = vfmaq_laneq_f32(c1, b0, va1, 3);
+                c2 = vfmaq_laneq_f32(c2, b0, va2, 3); c3 = vfmaq_laneq_f32(c3, b0, va3, 3);
+            }
+            float * d0 = C + (i + 0) * ldc + j;
+            float * d1 = C + (i + 1) * ldc + j;
+            float * d2 = C + (i + 2) * ldc + j;
+            float * d3 = C + (i + 3) * ldc + j;
+            if (beta_c == 0.0f && alpha == 1.0f) {
+                vst1q_f32(d0, c0); vst1q_f32(d1, c1); vst1q_f32(d2, c2); vst1q_f32(d3, c3);
+            } else if (beta_c == 1.0f && alpha == -1.0f) {
+                vst1q_f32(d0, vsubq_f32(vld1q_f32(d0), c0)); vst1q_f32(d1, vsubq_f32(vld1q_f32(d1), c1));
+                vst1q_f32(d2, vsubq_f32(vld1q_f32(d2), c2)); vst1q_f32(d3, vsubq_f32(vld1q_f32(d3), c3));
+            } else if (beta_c == 0.0f) {
+                vst1q_f32(d0, vmulq_f32(c0, valpha)); vst1q_f32(d1, vmulq_f32(c1, valpha));
+                vst1q_f32(d2, vmulq_f32(c2, valpha)); vst1q_f32(d3, vmulq_f32(c3, valpha));
+            } else {
+                vst1q_f32(d0, vfmaq_f32(vmulq_f32(vld1q_f32(d0), vbeta), c0, valpha));
+                vst1q_f32(d1, vfmaq_f32(vmulq_f32(vld1q_f32(d1), vbeta), c1, valpha));
+                vst1q_f32(d2, vfmaq_f32(vmulq_f32(vld1q_f32(d2), vbeta), c2, valpha));
+                vst1q_f32(d3, vfmaq_f32(vmulq_f32(vld1q_f32(d3), vbeta), c3, valpha));
+            }
+        }
+    }
+}
+
+// L1-tiled 4-row-outer / token-inner NEON GatedDeltaNet for short sequences,
+// and chunkwise WY-representation FP32 NEON GEMM for prefill (n_tokens >= 32).
 static ggml_status ggml_backend_freerknpu_compute_gdn(ggml_tensor * dst) {
     const ggml_tensor * src_q = dst->src[0], * src_k = dst->src[1], * src_v = dst->src[2];
     const ggml_tensor * src_g = dst->src[3], * src_beta = dst->src[4], * src_state = dst->src[5];
@@ -2696,7 +2857,11 @@ static ggml_status ggml_backend_freerknpu_compute_gdn(ggml_tensor * dst) {
     auto run_worker = [&](int tid, int n_w) {
         const int64_t ir0 = total_heads * tid / n_w;
         const int64_t ir1 = total_heads * (tid + 1) / n_w;
+        constexpr int64_t CHUNK = 32;
         std::vector<float> decay_v, beta_v, q_loc, k_loc, v_loc;
+        std::vector<float> S_t, KQ_c, V_c, K_t, U_buf, PO_buf;
+        alignas(16) float G_KK[CHUNK * CHUNK];
+        alignas(16) float G_QK[CHUNK * CHUNK];
         alignas(16) float sbuf[4][256];
         for (int64_t ir = ir0; ir < ir1; ++ir) {
             const int64_t iv1 = ir % n_h, iv3 = ir / n_h;
@@ -2752,6 +2917,202 @@ static ggml_status ggml_backend_freerknpu_compute_gdn(ggml_tensor * dst) {
                     attn0[j + 2] = vaddvq_f32(o2) * scale;
                     attn0[j + 3] = vaddvq_f32(o3) * scale;
                 }
+                continue;
+            }
+
+            bool use_chunk = n_tokens >= 32;
+            if (use_chunk) {
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    const float gt = *reinterpret_cast<const float *>(g_h + t * nbg2);
+                    if (!(gt <= 0.0f)) {
+                        use_chunk = false;
+                        break;
+                    }
+                }
+            }
+            if (use_chunk) {
+                S_t.resize(size_t(s_v) * s_v);
+                KQ_c.resize(size_t(2 * CHUNK) * s_v);
+                V_c.resize(size_t(CHUNK) * s_v);
+                K_t.resize(size_t(s_v) * CHUNK);
+                U_buf.resize(size_t(CHUNK) * s_v);
+                PO_buf.resize(size_t(2 * CHUNK) * s_v);
+
+                bool s_zero = true;
+                const int64_t s_elems = s_v * s_v;
+                for (int64_t idx = 0; idx < s_elems; idx += 4) {
+                    if (vmaxvq_u32(vreinterpretq_u32_f32(vabsq_f32(vld1q_f32(s_in + idx)))) != 0) {
+                        s_zero = false;
+                        break;
+                    }
+                }
+                if (!s_zero) {
+                    gdn_transpose_f32(s_in, s_v, S_t.data(), s_v, s_v, s_v);
+                }
+
+                double gamma[CHUNK];
+                float g_exp[CHUNK];
+                float b_c[CHUNK];
+                alignas(16) float end_dec[CHUNK];
+                const float32x4_t v_min_exp = vdupq_n_f32(-86.0f);
+                const float32x4_t v_zero = vdupq_n_f32(0.0f);
+                const float32x4_t v_scale = vdupq_n_f32(scale);
+
+                for (int64_t t0 = 0; t0 < n_tokens; t0 += CHUNK) {
+                    const int64_t c = std::min<int64_t>(CHUNK, n_tokens - t0);
+                    const int64_t c_pad = (c + 3) & ~3;
+                    float * K_ptr = KQ_c.data();
+                    float * Q_ptr = KQ_c.data() + c_pad * s_v;
+                    float * P_ptr = PO_buf.data();
+                    float * O_ptr = PO_buf.data() + c_pad * s_v;
+                    double acc = 0.0;
+                    for (int64_t t = 0; t < c; ++t) {
+                        acc += static_cast<double>(*reinterpret_cast<const float *>(g_h + (t0 + t) * nbg2));
+                        gamma[t] = acc;
+                        g_exp[t] = (acc < -86.0) ? 0.0f : static_cast<float>(std::exp(acc));
+                        b_c[t] = *reinterpret_cast<const float *>(b_h + (t0 + t) * nbb2);
+                        std::memcpy(Q_ptr + t * s_v, q_h + (t0 + t) * nbq2, size_t(s_v) * sizeof(float));
+                        std::memcpy(K_ptr + t * s_v, k_h + (t0 + t) * nbk2, size_t(s_v) * sizeof(float));
+                        std::memcpy(V_c.data() + t * s_v, v_h + (t0 + t) * nbv2, size_t(s_v) * sizeof(float));
+                    }
+                    for (int64_t t = c; t < c_pad; ++t) {
+                        std::memset(Q_ptr + t * s_v, 0, size_t(s_v) * sizeof(float));
+                        std::memset(K_ptr + t * s_v, 0, size_t(s_v) * sizeof(float));
+                        std::memset(V_c.data() + t * s_v, 0, size_t(s_v) * sizeof(float));
+                    }
+
+                    gdn_transpose_f32(K_ptr, s_v, K_t.data(), c_pad, c_pad, s_v);
+                    gdn_gemm_nn(c_pad, c_pad, s_v, K_ptr, s_v, K_t.data(), c_pad, G_KK, c_pad, 1.0f, 0.0f, true, false);
+                    gdn_gemm_nn(c_pad, c_pad, s_v, Q_ptr, s_v, K_t.data(), c_pad, G_QK, c_pad, 1.0f, 0.0f, true, false);
+
+                    // Overwrite G_KK -> M (strictly lower triangular) and G_QK -> L_QK (lower triangular).
+                    for (int64_t t = 0; t < c; ++t) {
+                        float * m_row = G_KK + t * c_pad;
+                        float * l_row = G_QK + t * c_pad;
+                        const double gt = gamma[t];
+                        const float bt = b_c[t];
+                        const float32x4_t vbt = vdupq_n_f32(bt);
+                        int64_t s = 0;
+                        for (; s + 4 <= t; s += 4) {
+                            alignas(16) float df[4] = {
+                                static_cast<float>(gt - gamma[s + 0]),
+                                static_cast<float>(gt - gamma[s + 1]),
+                                static_cast<float>(gt - gamma[s + 2]),
+                                static_cast<float>(gt - gamma[s + 3]),
+                            };
+                            const float32x4_t vdf = vld1q_f32(df);
+                            const float32x4_t vdec = vbslq_f32(vcltq_f32(vdf, v_min_exp), v_zero, fast_exp_f32x4(vdf));
+                            vst1q_f32(l_row + s, vmulq_f32(vdec, vld1q_f32(l_row + s)));
+                            vst1q_f32(m_row + s, vmulq_f32(vmulq_f32(vbt, vdec), vld1q_f32(m_row + s)));
+                        }
+                        for (; s < t; ++s) {
+                            const double df = gt - gamma[s];
+                            const float dec = (df < -86.0) ? 0.0f : static_cast<float>(std::exp(df));
+                            l_row[s] *= dec;
+                            m_row[s] *= bt * dec;
+                        }
+                        m_row[t] = 0.0f;
+                        for (int64_t s2 = t + 1; s2 < c_pad; ++s2) {
+                            l_row[s2] = 0.0f;
+                            m_row[s2] = 0.0f;
+                        }
+                    }
+                    for (int64_t t = c; t < c_pad; ++t) {
+                        std::memset(G_KK + t * c_pad, 0, size_t(c_pad) * sizeof(float));
+                        std::memset(G_QK + t * c_pad, 0, size_t(c_pad) * sizeof(float));
+                    }
+
+                    if (!s_zero) {
+                        gdn_gemm_nn(2 * c_pad, s_v, s_v, KQ_c.data(), s_v, S_t.data(), s_v, PO_buf.data(), s_v, 1.0f, 0.0f, false, false);
+                        for (int64_t t = 0; t < c; ++t) {
+                            const float32x4_t vge = vdupq_n_f32(g_exp[t]);
+                            const float32x4_t vbt = vdupq_n_f32(b_c[t]);
+                            const float * vr = V_c.data() + t * s_v;
+                            const float * pr = P_ptr + t * s_v;
+                            float * ur = U_buf.data() + t * s_v;
+                            for (int64_t j = 0; j < s_v; j += 4) {
+                                vst1q_f32(ur + j, vmulq_f32(vbt, vfmsq_f32(vld1q_f32(vr + j), vge, vld1q_f32(pr + j))));
+                            }
+                        }
+                    } else {
+                        for (int64_t t = 0; t < c; ++t) {
+                            const float32x4_t vbt = vdupq_n_f32(b_c[t]);
+                            const float * vr = V_c.data() + t * s_v;
+                            float * ur = U_buf.data() + t * s_v;
+                            for (int64_t j = 0; j < s_v; j += 4) {
+                                vst1q_f32(ur + j, vmulq_f32(vbt, vld1q_f32(vr + j)));
+                            }
+                        }
+                    }
+                    for (int64_t t = c; t < c_pad; ++t) {
+                        std::memset(U_buf.data() + t * s_v, 0, size_t(s_v) * sizeof(float));
+                    }
+
+                    // Blocked forward substitution solving (I + M) U = R in-place.
+                    for (int64_t b0 = 0; b0 < c; b0 += 8) {
+                        const int64_t b_rows = std::min<int64_t>(8, c_pad - b0);
+                        if (b0 > 0) {
+                            gdn_gemm_nn(b_rows, s_v, b0, G_KK + b0 * c_pad, c_pad, U_buf.data(), s_v,
+                                        U_buf.data() + b0 * s_v, s_v, -1.0f, 1.0f, false, false);
+                        }
+                        const int64_t b_end = std::min<int64_t>(b0 + 8, c);
+                        for (int64_t t = b0 + 1; t < b_end; ++t) {
+                            float * ut = U_buf.data() + t * s_v;
+                            const float * m_row = G_KK + t * c_pad;
+                            for (int64_t s = b0; s < t; ++s) {
+                                const float mts = m_row[s];
+                                if (mts == 0.0f) {
+                                    continue;
+                                }
+                                const float32x4_t vm = vdupq_n_f32(mts);
+                                const float * us = U_buf.data() + s * s_v;
+                                for (int64_t j = 0; j < s_v; j += 4) {
+                                    vst1q_f32(ut + j, vfmsq_f32(vld1q_f32(ut + j), vm, vld1q_f32(us + j)));
+                                }
+                            }
+                        }
+                    }
+
+                    // Intra-chunk output O_intra = L_QK @ U (reuse P_ptr), then combine with O_inter.
+                    gdn_gemm_nn(c_pad, s_v, c_pad, G_QK, c_pad, U_buf.data(), s_v, P_ptr, s_v, 1.0f, 0.0f, false, true);
+                    for (int64_t t = 0; t < c; ++t) {
+                        float * ao = attn0 + (t0 + t) * s_v * n_h;
+                        const float * oi = P_ptr + t * s_v;
+                        if (s_zero) {
+                            for (int64_t j = 0; j < s_v; j += 4) {
+                                vst1q_f32(ao + j, vmulq_f32(v_scale, vld1q_f32(oi + j)));
+                            }
+                        } else {
+                            const float32x4_t vge = vdupq_n_f32(g_exp[t]);
+                            const float * oin = O_ptr + t * s_v;
+                            for (int64_t j = 0; j < s_v; j += 4) {
+                                vst1q_f32(ao + j, vmulq_f32(v_scale, vfmaq_f32(vld1q_f32(oi + j), vge, vld1q_f32(oin + j))));
+                            }
+                        }
+                    }
+
+                    // Scale K_t columns by exp(gamma[c-1] - gamma[s]) and update S_t.
+                    const double g_last = gamma[c - 1];
+                    for (int64_t s = 0; s < c; ++s) {
+                        const double df = g_last - gamma[s];
+                        end_dec[s] = (df < -86.0) ? 0.0f : static_cast<float>(std::exp(df));
+                    }
+                    for (int64_t s = c; s < c_pad; ++s) {
+                        end_dec[s] = 0.0f;
+                    }
+                    for (int64_t i = 0; i < s_v; ++i) {
+                        float * kr = K_t.data() + i * c_pad;
+                        for (int64_t s = 0; s < c_pad; s += 4) {
+                            vst1q_f32(kr + s, vmulq_f32(vld1q_f32(kr + s), vld1q_f32(end_dec + s)));
+                        }
+                    }
+                    const float end_beta = s_zero ? 0.0f : g_exp[c - 1];
+                    gdn_gemm_nn(s_v, s_v, c_pad, K_t.data(), c_pad, U_buf.data(), s_v,
+                                S_t.data(), s_v, 1.0f, end_beta, false, false);
+                    s_zero = false;
+                }
+
+                gdn_transpose_f32(S_t.data(), s_v, s_out, s_v, s_v, s_v);
                 continue;
             }
 
