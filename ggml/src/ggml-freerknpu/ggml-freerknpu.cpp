@@ -563,18 +563,28 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
         return false;
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
-    if (is_i8_weight_type(w->type) && m == 1 && n * k < 262144) {
+    if (is_i8_weight_type(w->type) && m == 1 && n * k * a->ne[2] < 262144) {
         const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
         if (!force || std::strcmp(force, "1") != 0) {
             return false;
         }
     }
-    return m >= 1 && m <= UINT32_MAX && n >= 1 && n <= UINT32_MAX && k >= 1 && k <= UINT32_MAX &&
-           k % ggml_blck_size(w->type) == 0 &&
-           freerknpu_prefers_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) &&
-           a->ne[0] == k && op->ne[0] == n && op->ne[1] == m &&
-           ggml_is_matrix(w) && ggml_is_matrix(a) && ggml_is_matrix(op) &&
-           ggml_is_contiguous(w) && ggml_is_contiguous(a) && ggml_is_contiguous(op);
+    if (m < 1 || m > UINT32_MAX || n < 1 || n > UINT32_MAX || k < 1 || k > UINT32_MAX ||
+        k % ggml_blck_size(w->type) != 0 ||
+        !freerknpu_prefers_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) ||
+        a->ne[0] != k || op->ne[0] != n || op->ne[1] != m) {
+        return false;
+    }
+    if (ggml_is_matrix(w) && ggml_is_matrix(a) && ggml_is_matrix(op)) {
+        return ggml_is_contiguous(w) && ggml_is_contiguous(a) && ggml_is_contiguous(op);
+    }
+    // 3D batched MUL_MAT for INT8 weights (e.g. Gemma-3n altup_proj [2048, 2048, 3]).
+    return is_i8_weight_type(w->type) &&
+           w->ne[3] == 1 && a->ne[3] == 1 && op->ne[3] == 1 &&
+           w->ne[2] >= 1 && a->ne[2] == op->ne[2] && (a->ne[2] % w->ne[2]) == 0 &&
+           w->nb[0] == ggml_type_size(w->type) && w->nb[1] == ggml_row_size(w->type, k) &&
+           a->nb[0] == sizeof(float) && a->nb[1] == size_t(k) * sizeof(float) &&
+           op->nb[0] == sizeof(float) && op->nb[1] == size_t(n) * sizeof(float);
 }
 
 static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, ggml_tensor * op) {
@@ -596,6 +606,32 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, g
                         : (w_beg - out_beg) < ggml_nbytes(op)) {
         GGML_LOG_ERROR("FreeRKNPU: weight and output buffers overlap\n");
         return GGML_STATUS_FAILED;
+    }
+    if (a->ne[2] > 1) {
+        const int64_t r2 = a->ne[2] / w->ne[2];
+        for (int64_t i2 = 0; i2 < a->ne[2]; ++i2) {
+            const int32_t iw2 = static_cast<int32_t>(i2 / r2);
+            const auto * act = reinterpret_cast<const float *>(static_cast<const char *>(a->data) + i2 * a->nb[2]);
+            auto * dst = reinterpret_cast<float *>(static_cast<char *>(op->data) + i2 * op->nb[2]);
+            const freerknpu_weight * pw = get_or_prepare_i8_expert(w, iw2);
+            int rc = 0;
+            if (pw) {
+                rc = freerknpu_matmul_prepared_i8(dev, m, act, pw, dst);
+            } else {
+                std::vector<int8_t> q;
+                std::vector<float> scales;
+                const uint8_t * wptr = static_cast<const uint8_t *>(w->data) + size_t(iw2) * w->nb[2];
+                if (!quantize_weight_rows_i8_ptr(wptr, w->type, w->nb[1], n, k, q, scales)) {
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+                rc = freerknpu_matmul_i8(dev, m, n, k, act, q.data(), scales.data(), dst);
+            }
+            if (rc != 0) {
+                GGML_LOG_ERROR("FreeRKNPU: batched matmul failed (%d)\n", rc);
+                return GGML_STATUS_FAILED;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
     }
     ggml_backend_buffer_t buf = w->view_src ? w->view_src->buffer : w->buffer;
     std::unique_lock<std::mutex> weight_lock;
@@ -680,7 +716,8 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat_group(
 }
 
 static bool can_batch_i8_mul_mat(const ggml_tensor * op) {
-    if (!freerknpu_supports_mul_mat(op) || !is_i8_weight_type(op->src[0]->type)) {
+    if (!freerknpu_supports_mul_mat(op) || !is_i8_weight_type(op->src[0]->type) ||
+        !ggml_is_matrix(op->src[0]) || !ggml_is_matrix(op->src[1]) || !ggml_is_matrix(op)) {
         return false;
     }
     const ggml_tensor * w = op->src[0], * a = op->src[1];
