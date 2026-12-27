@@ -1046,11 +1046,8 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
             const char * v_head = static_cast<const char *>(v->data) + size_t(iv2) * v->nb[2];
             const bool k_contig = (nbk1 == size_t(dk) * sizeof(uint16_t));
 
-            // Keep S_f32 + P_f16 (~2.25 MiB) inside the 3 MiB L3 cache and <= 512 rows (one NPU batch)
-            // while skipping masked-out future keys per query block.
-            const int max_m_by_l3 = std::max(128, int((1536u << 10) / (size_t(n_kv) * sizeof(float))));
-            const int m_limit = std::min(512, max_m_by_l3);
-            const int bq_step = std::max(1, std::min(n_q, m_limit / gh));
+            // Cap at 512 rows (one NPU batch) to minimize K/V repacking while keeping causal skip granular.
+            const int bq_step = std::max(1, std::min(n_q, 512 / gh));
 
             for (int iq0 = 0; iq0 < n_q && npu_ok; iq0 += bq_step) {
                 const int bq = std::min(bq_step, n_q - iq0);
