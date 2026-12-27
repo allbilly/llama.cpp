@@ -741,7 +741,7 @@ static bool freerknpu_supports_glu(const ggml_tensor * op) {
         return false;
     }
     const ggml_glu_op gop = ggml_get_glu_op(op);
-    if (gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_GEGLU) {
+    if (gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_GEGLU && gop != GGML_GLU_OP_GEGLU_ERF) {
         return false;
     }
     if (!ggml_is_contiguous_1(op->src[0]) || !ggml_is_contiguous_1(op)) {
@@ -797,7 +797,37 @@ static inline float32x4_t gelu_f32x4(float32x4_t g) {
                                   vfmaq_f32(one, vdupq_n_f32(0.044715f), vmulq_f32(g, g)));
     return vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), g), vaddq_f32(one, fast_tanh_f32x4(inner)));
 }
+static inline float32x4_t gelu_erf_f32x4(float32x4_t g) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t z = vmulq_f32(vabsq_f32(g), vdupq_n_f32(0.7071067811865475f));
+    float32x4_t d = vfmaq_f32(one, z, vdupq_n_f32(0.3275911f));
+    float32x4_t t = fast_rcp_f32x4(d);
+    t = vmulq_f32(t, vrecpsq_f32(d, t));
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(-1.453152027f), t, vdupq_n_f32(1.061405429f));
+    p = vfmaq_f32(vdupq_n_f32(1.421413741f), t, p);
+    p = vfmaq_f32(vdupq_n_f32(-0.284496736f), t, p);
+    p = vfmaq_f32(vdupq_n_f32(0.254829592f), t, p);
+    float32x4_t erfc_z =
+        vmulq_f32(vmulq_f32(t, p), fast_exp2_f32x4(vmulq_f32(vmulq_f32(z, z), vdupq_n_f32(-1.4426950408889634f))));
+    float32x4_t factor = vbslq_f32(vcltq_f32(g, vdupq_n_f32(0.0f)), erfc_z, vsubq_f32(vdupq_n_f32(2.0f), erfc_z));
+    return vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), g), factor);
+}
+
+static inline float32x4_t sigmoid_f32x4(float32x4_t x) {
+    return fast_rcp_f32x4(vaddq_f32(vdupq_n_f32(1.0f),
+                                    fast_exp2_f32x4(vmulq_f32(x, vdupq_n_f32(-1.4426950408889634f)))));
+}
 #endif
+
+static int to_freerknpu_glu_op(ggml_glu_op gop) {
+    if (gop == GGML_GLU_OP_GEGLU) {
+        return FREERKNPU_GLU_GEGLU;
+    }
+    if (gop == GGML_GLU_OP_GEGLU_ERF) {
+        return FREERKNPU_GLU_GEGLU_ERF;
+    }
+    return FREERKNPU_GLU_SWIGLU;
+}
 
 static ggml_status ggml_backend_freerknpu_compute_glu(ggml_tensor * op) {
     if (!freerknpu_supports_glu(op)) {
@@ -805,7 +835,7 @@ static ggml_status ggml_backend_freerknpu_compute_glu(ggml_tensor * op) {
     }
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
-    const bool is_geglu = ggml_get_glu_op(op) == GGML_GLU_OP_GEGLU;
+    const ggml_glu_op gop = ggml_get_glu_op(op);
     const int32_t swapped = ggml_get_op_params_i32(op, 1);
     const int64_t nc = op->ne[0];
     const int64_t nr = ggml_nrows(src0);
@@ -828,9 +858,13 @@ static ggml_status ggml_backend_freerknpu_compute_glu(ggml_tensor * op) {
         float * d = reinterpret_cast<float *>(d_base + r * d_nb1);
         int64_t i = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-        if (is_geglu) {
+        if (gop == GGML_GLU_OP_GEGLU) {
             for (; i + 4 <= nc; i += 4) {
                 vst1q_f32(d + i, vmulq_f32(gelu_f32x4(vld1q_f32(g + i)), vld1q_f32(u + i)));
+            }
+        } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
+            for (; i + 4 <= nc; i += 4) {
+                vst1q_f32(d + i, vmulq_f32(gelu_erf_f32x4(vld1q_f32(g + i)), vld1q_f32(u + i)));
             }
         } else {
             for (; i + 4 <= nc; i += 4) {
@@ -840,8 +874,11 @@ static ggml_status ggml_backend_freerknpu_compute_glu(ggml_tensor * op) {
 #endif
         for (; i < nc; ++i) {
             const float x = g[i];
-            const float act = is_geglu
+            const float act = gop == GGML_GLU_OP_GEGLU
                 ? 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)))
+                : gop == GGML_GLU_OP_GEGLU_ERF
+                ? (x < -5.5f ? 0.5f * x * std::erfc(-x * 0.7071067811865475f)
+                             : 0.5f * x * (1.0f + std::erf(x * 0.7071067811865475f)))
                 : (x / (1.0f + std::exp(-x)));
             d[i] = act * u[i];
         }
@@ -2052,12 +2089,13 @@ static bool freerknpu_supports_unary(const ggml_tensor * op) {
         return false;
     }
     const ggml_unary_op uop = ggml_get_unary_op(op);
-    return uop == GGML_UNARY_OP_GELU || uop == GGML_UNARY_OP_SILU;
+    return uop == GGML_UNARY_OP_GELU || uop == GGML_UNARY_OP_SILU ||
+           uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS;
 }
 
 static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
     const ggml_tensor * src = dst->src[0];
-    const bool is_gelu = ggml_get_unary_op(dst) == GGML_UNARY_OP_GELU;
+    const ggml_unary_op uop = ggml_get_unary_op(dst);
     const int64_t ne0 = src->ne[0], ne1 = src->ne[1], ne2 = src->ne[2], ne3 = src->ne[3];
     const int64_t n_rows = ne1 * ne2 * ne3;
     const int nw = (n_rows * ne0 >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
@@ -2074,7 +2112,7 @@ static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
             float * y = reinterpret_cast<float *>(
                 static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
             int64_t i = 0;
-            if (is_gelu) {
+            if (uop == GGML_UNARY_OP_GELU) {
                 for (; i + 4 <= ne0; i += 4) {
                     vst1q_f32(y + i, gelu_f32x4(vld1q_f32(x + i)));
                 }
@@ -2082,13 +2120,99 @@ static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
                     const float v = x[i];
                     y[i] = 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * v * (1.0f + 0.044715f * v * v)));
                 }
-            } else {
+            } else if (uop == GGML_UNARY_OP_SILU) {
                 for (; i + 4 <= ne0; i += 4) {
                     vst1q_f32(y + i, silu_f32x4(vld1q_f32(x + i)));
                 }
                 for (; i < ne0; ++i) {
                     const float v = x[i];
                     y[i] = v / (1.0f + std::exp(-v));
+                }
+            } else if (uop == GGML_UNARY_OP_SIGMOID) {
+                for (; i + 4 <= ne0; i += 4) {
+                    vst1q_f32(y + i, sigmoid_f32x4(vld1q_f32(x + i)));
+                }
+                for (; i < ne0; ++i) {
+                    y[i] = 1.0f / (1.0f + std::exp(-x[i]));
+                }
+            } else {
+                for (; i < ne0; ++i) {
+                    const float v = x[i];
+                    y[i] = v > 20.0f ? v : std::log1p(std::exp(v));
+                }
+            }
+        }
+    };
+
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_ssm_conv(const ggml_tensor * op) {
+    if (op->op != GGML_OP_SSM_CONV || !op->src[0] || !op->src[1]) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0], * s1 = op->src[1];
+    return op->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_F32 &&
+           s0->nb[0] == sizeof(float) && s1->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+           s0->nb[1] == size_t(s0->ne[0]) * sizeof(float) &&
+           s1->nb[1] == size_t(s1->ne[0]) * sizeof(float);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_ssm_conv(ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0], * src1 = dst->src[1];
+    const int64_t nc = src1->ne[0], nr = src0->ne[1];
+    const int64_t n_t = dst->ne[1], n_s = dst->ne[2];
+    const int nw = (n_s * n_t * nr * nc >= 32768) ? std::min<int>(4, static_cast<int>(nr)) : 1;
+
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t r0 = nr * tid / n_w;
+        const int64_t r1 = nr * (tid + 1) / n_w;
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            const char * s_seq = static_cast<const char *>(src0->data) + i3 * src0->nb[2];
+            char * d_seq = static_cast<char *>(dst->data) + i3 * dst->nb[2];
+            const size_t d_nb1 = dst->nb[1];
+            for (int64_t i1 = r0; i1 < r1; ++i1) {
+                const float * s_row = reinterpret_cast<const float *>(s_seq + i1 * src0->nb[1]);
+                const float * c_row = reinterpret_cast<const float *>(
+                    static_cast<const char *>(src1->data) + i1 * src1->nb[1]);
+                if (nc == 4) {
+                    const float c0 = c_row[0], c1 = c_row[1], c2 = c_row[2], c3 = c_row[3];
+                    const float32x4_t vc0 = vdupq_n_f32(c0), vc1 = vdupq_n_f32(c1);
+                    const float32x4_t vc2 = vdupq_n_f32(c2), vc3 = vdupq_n_f32(c3);
+                    int64_t t = 0;
+                    for (; t + 4 <= n_t; t += 4) {
+                        float32x4_t v = vmulq_f32(vld1q_f32(s_row + t), vc0);
+                        v = vfmaq_f32(v, vld1q_f32(s_row + t + 1), vc1);
+                        v = vfmaq_f32(v, vld1q_f32(s_row + t + 2), vc2);
+                        v = vfmaq_f32(v, vld1q_f32(s_row + t + 3), vc3);
+                        reinterpret_cast<float *>(d_seq + (t + 0) * d_nb1)[i1] = vgetq_lane_f32(v, 0);
+                        reinterpret_cast<float *>(d_seq + (t + 1) * d_nb1)[i1] = vgetq_lane_f32(v, 1);
+                        reinterpret_cast<float *>(d_seq + (t + 2) * d_nb1)[i1] = vgetq_lane_f32(v, 2);
+                        reinterpret_cast<float *>(d_seq + (t + 3) * d_nb1)[i1] = vgetq_lane_f32(v, 3);
+                    }
+                    for (; t < n_t; ++t) {
+                        reinterpret_cast<float *>(d_seq + t * d_nb1)[i1] =
+                            s_row[t] * c0 + s_row[t + 1] * c1 + s_row[t + 2] * c2 + s_row[t + 3] * c3;
+                    }
+                } else {
+                    for (int64_t t = 0; t < n_t; ++t) {
+                        float sum = 0.0f;
+                        for (int64_t k = 0; k < nc; ++k) {
+                            sum += s_row[t + k] * c_row[k];
+                        }
+                        reinterpret_cast<float *>(d_seq + t * d_nb1)[i1] = sum;
+                    }
                 }
             }
         }
@@ -2992,6 +3116,8 @@ static ggml_status ggml_backend_freerknpu_exec_single(freerknpu_ctx * ctx, ggml_
             return ggml_backend_freerknpu_compute_scale(op);
         case GGML_OP_UNARY:
             return ggml_backend_freerknpu_compute_unary(op);
+        case GGML_OP_SSM_CONV:
+            return ggml_backend_freerknpu_compute_ssm_conv(op);
         case GGML_OP_ROPE:
             return ggml_backend_freerknpu_compute_rope(ctx, op);
         case GGML_OP_SET_ROWS:
@@ -3076,8 +3202,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 !tensor_used_after(graph, i + 3, op2)) {
                 ggml_tensor * op_g = (op2->src[0] == op) ? op : op1;
                 ggml_tensor * op_u = (op2->src[0] == op) ? op1 : op;
-                const int glu_op = ggml_get_glu_op(op2) == GGML_GLU_OP_GEGLU
-                    ? FREERKNPU_GLU_GEGLU : FREERKNPU_GLU_SWIGLU;
+                const int glu_op = to_freerknpu_glu_op(ggml_get_glu_op(op2));
                 const ggml_status status = ggml_backend_freerknpu_compute_moe_ffn_glu(ctx, op_g, op_u, op3, glu_op);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -3114,8 +3239,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 !tensor_used_after(graph, i + 3, op2)) {
                 ggml_tensor * op_g = (op2->src[0] == op) ? op : op1;
                 ggml_tensor * op_u = (op2->src[0] == op) ? op1 : op;
-                const int glu_op = ggml_get_glu_op(op2) == GGML_GLU_OP_GEGLU
-                    ? FREERKNPU_GLU_GEGLU : FREERKNPU_GLU_SWIGLU;
+                const int glu_op = to_freerknpu_glu_op(ggml_get_glu_op(op2));
                 const ggml_status status = ggml_backend_freerknpu_compute_ffn_glu(ctx, op_g, op_u, op3, glu_op);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -3172,8 +3296,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 const int32_t swapped = ggml_get_op_params_i32(op1, 1);
                 const uint32_t gate_row0 = swapped ? n_ff : 0;
                 const uint32_t up_row0 = swapped ? 0 : n_ff;
-                const int glu_op = ggml_get_glu_op(op1) == GGML_GLU_OP_GEGLU
-                    ? FREERKNPU_GLU_GEGLU : FREERKNPU_GLU_SWIGLU;
+                const int glu_op = to_freerknpu_glu_op(ggml_get_glu_op(op1));
                 const ggml_status status = ggml_backend_freerknpu_compute_ffn_glu_split(
                     ctx, op, op2, gate_row0, up_row0, n_ff, glu_op);
                 if (status != GGML_STATUS_SUCCESS) {
@@ -3383,6 +3506,8 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
             return freerknpu_supports_scale(op);
         case GGML_OP_UNARY:
             return freerknpu_supports_unary(op);
+        case GGML_OP_SSM_CONV:
+            return freerknpu_supports_ssm_conv(op);
         case GGML_OP_ROPE:
             return freerknpu_supports_rope(op);
         case GGML_OP_SET_ROWS:
