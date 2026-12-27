@@ -4,8 +4,10 @@
 
 #include <freerknpu.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -229,13 +231,9 @@ const freerknpu_weight * find_weight(freerknpu_buf_ctx * ctx, const ggml_tensor 
     return nullptr;
 }
 
-const freerknpu_weight * prepare_weight(freerknpu_buf_ctx * ctx, const ggml_tensor * w, const ggml_fp16_t * data) {
+const freerknpu_weight * cache_weight(freerknpu_buf_ctx * ctx, const ggml_tensor * w, freerknpu_weight * pw) {
     freerknpu_device * dev = ctx->dev.get();
     const uint32_t n = static_cast<uint32_t>(w->ne[1]), k = static_cast<uint32_t>(w->ne[0]);
-    freerknpu_weight * pw = nullptr;
-    if (freerknpu_weight_prepare(dev, n, k, data, &pw) != 0) {
-        return nullptr;
-    }
     try {
         freerknpu_buf_ctx::entry entry { pw, n, k, w->type, ggml_nbytes(w), {} };
         if (!ctx->read_only) {
@@ -248,6 +246,96 @@ const freerknpu_weight * prepare_weight(freerknpu_buf_ctx * ctx, const ggml_tens
         return nullptr;
     }
     return pw;
+}
+
+const freerknpu_weight * prepare_weight(freerknpu_buf_ctx * ctx, const ggml_tensor * w, const ggml_fp16_t * data) {
+    freerknpu_device * dev = ctx->dev.get();
+    const uint32_t n = static_cast<uint32_t>(w->ne[1]), k = static_cast<uint32_t>(w->ne[0]);
+    freerknpu_weight * pw = nullptr;
+    if (freerknpu_weight_prepare(dev, n, k, data, &pw) != 0) {
+        return nullptr;
+    }
+    return cache_weight(ctx, w, pw);
+}
+
+const freerknpu_weight * prepare_weight_i8(
+        freerknpu_buf_ctx * ctx, const ggml_tensor * w, const int8_t * data, const float * scales) {
+    freerknpu_device * dev = ctx->dev.get();
+    const uint32_t n = static_cast<uint32_t>(w->ne[1]), k = static_cast<uint32_t>(w->ne[0]);
+    freerknpu_weight * pw = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, n, k, data, scales, &pw) != 0) {
+        return nullptr;
+    }
+    return cache_weight(ctx, w, pw);
+}
+
+bool quantize_weight_rows_i8(const ggml_tensor * w, std::vector<int8_t> & q, std::vector<float> & scales) {
+    const uint32_t n = static_cast<uint32_t>(w->ne[1]), k = static_cast<uint32_t>(w->ne[0]);
+    if (n > q.max_size() / k) {
+        return false;
+    }
+    try {
+        q.resize(size_t(n) * k);
+        scales.resize(n);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    const auto to_float = ggml_get_type_traits(w->type)->to_float;
+    const auto * src = static_cast<const uint8_t *>(w->data);
+    int alloc_err = 0;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel num_threads(4) if (size_t(n) * k >= 65536) reduction(|:alloc_err)
+#endif
+    {
+        std::vector<float> row;
+        try {
+            row.resize(k);
+        } catch (const std::bad_alloc &) {
+            alloc_err = 1;
+        }
+        if (!alloc_err) {
+#ifdef GGML_USE_OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t i = 0; i < n; ++i) {
+                to_float(src + i * w->nb[1], row.data(), k);
+                float amax = 0.0f;
+                uint32_t j = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vmax0 = vdupq_n_f32(0.0f), vmax1 = vdupq_n_f32(0.0f);
+                for (; j + 8 <= k; j += 8) {
+                    vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(row.data() + j)));
+                    vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(row.data() + j + 4)));
+                }
+                amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+#endif
+                for (; j < k; ++j) {
+                    amax = std::max(amax, std::fabs(row[j]));
+                }
+                const float sc = amax / 127.0f;
+                const float inv = sc > 1e-30f ? 1.0f / sc : 0.0f;
+                scales[i] = sc > 1e-30f ? sc : 0.0f;
+                int8_t * dst = q.data() + i * k;
+                uint32_t p = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const float32x4_t vinv = vdupq_n_f32(inv);
+                for (; p + 16 <= k; p += 16) {
+                    int16x8_t lo = vqmovn_high_s32(
+                        vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p), vinv))),
+                        vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 4), vinv)));
+                    int16x8_t hi = vqmovn_high_s32(
+                        vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 8), vinv))),
+                        vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row.data() + p + 12), vinv)));
+                    vst1q_s8(dst + p, vmaxq_s8(vqmovn_high_s16(vqmovn_s16(lo), hi), vdupq_n_s8(-127)));
+                }
+#endif
+                for (; p < k; ++p) {
+                    dst[p] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, std::nearbyintf(row[p] * inv))));
+                }
+            }
+        }
+    }
+    return alloc_err == 0;
 }
 
 bool convert_activation_range(const float * src, ggml_fp16_t * dst, uint32_t count) {
@@ -308,6 +396,12 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
         return false;
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
+    if (w->type == GGML_TYPE_Q8_0 && m == 1 && n * k < 262144) {
+        const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
+        if (!force || std::strcmp(force, "1") != 0) {
+            return false;
+        }
+    }
     return m >= 1 && m <= UINT32_MAX && n >= 1 && n <= UINT32_MAX && k >= 1 && k <= UINT32_MAX &&
            k % ggml_blck_size(w->type) == 0 &&
            freerknpu_prefers_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) &&
@@ -336,18 +430,6 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, g
         GGML_LOG_ERROR("FreeRKNPU: weight and output buffers overlap\n");
         return GGML_STATUS_FAILED;
     }
-    const uint32_t act_count = m * k;
-    if (ctx->act_buf.size() < act_count) {
-        try {
-            ctx->act_buf.resize(act_count);
-        } catch (const std::bad_alloc &) {
-            return GGML_STATUS_ALLOC_FAILED;
-        }
-    }
-    if (!convert_activations(static_cast<const float *>(a->data), ctx->act_buf.data(), act_count)) {
-        GGML_LOG_ERROR("FreeRKNPU: activation outside the finite F16 range\n");
-        return GGML_STATUS_FAILED;
-    }
     ggml_backend_buffer_t buf = w->view_src ? w->view_src->buffer : w->buffer;
     std::unique_lock<std::mutex> weight_lock;
     freerknpu_buf_ctx * cache = nullptr;
@@ -359,42 +441,185 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, g
         }
     }
     const freerknpu_weight * pw = cache ? find_weight(cache, w) : nullptr;
-    std::vector<ggml_fp16_t> converted;
-    const ggml_fp16_t * data = nullptr;
-    if (!pw) {
-        if (w->type == GGML_TYPE_F16) {
-            data = static_cast<const ggml_fp16_t *>(w->data);
-        } else {
-            std::vector<float> row;
-            if (n > converted.max_size() / k || k > row.max_size()) {
+    int rc = 0;
+    if (w->type == GGML_TYPE_Q8_0) {
+        std::vector<int8_t> q;
+        std::vector<float> scales;
+        if (!pw) {
+            if (!quantize_weight_rows_i8(w, q, scales)) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
+            if (cache) {
+                pw = prepare_weight_i8(cache, w, q.data(), scales.data());
+            }
+        }
+        const auto * act = static_cast<const float *>(a->data);
+        rc = pw ? freerknpu_matmul_prepared_i8(dev, m, act, pw, static_cast<float *>(op->data))
+                : freerknpu_matmul_i8(dev, m, n, k, act, q.data(), scales.data(), static_cast<float *>(op->data));
+    } else {
+        const uint32_t act_count = m * k;
+        if (ctx->act_buf.size() < act_count) {
             try {
-                converted.resize(size_t(n) * k);
-                row.resize(k);
+                ctx->act_buf.resize(act_count);
             } catch (const std::bad_alloc &) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
-            const auto to_float = ggml_get_type_traits(w->type)->to_float;
-            const auto * src = static_cast<const uint8_t *>(w->data);
-            for (size_t i = 0; i < n; ++i) {
-                to_float(src + i * w->nb[1], row.data(), k);
-                ggml_fp32_to_fp16_row(row.data(), converted.data() + i * k, k);
-            }
-            data = converted.data();
         }
-        if (cache) {
+        if (!convert_activations(static_cast<const float *>(a->data), ctx->act_buf.data(), act_count)) {
+            GGML_LOG_ERROR("FreeRKNPU: activation outside the finite F16 range\n");
+            return GGML_STATUS_FAILED;
+        }
+        const auto * data = static_cast<const ggml_fp16_t *>(w->data);
+        if (!pw && cache) {
             pw = prepare_weight(cache, w, data);
         }
+        rc = pw ? freerknpu_matmul_prepared(dev, m, ctx->act_buf.data(), pw, static_cast<float *>(op->data))
+                : freerknpu_matmul(dev, m, n, k, ctx->act_buf.data(), data, static_cast<float *>(op->data));
     }
-    const int rc = pw
-        ? freerknpu_matmul_prepared(dev, m, ctx->act_buf.data(), pw, static_cast<float *>(op->data))
-        : freerknpu_matmul(dev, m, n, k, ctx->act_buf.data(), data, static_cast<float *>(op->data));
     if (rc != 0) {
         GGML_LOG_ERROR("FreeRKNPU: matmul failed (%d)\n", rc);
         return GGML_STATUS_FAILED;
     }
     return GGML_STATUS_SUCCESS;
+}
+
+static bool ranges_overlap(const void * a, size_t a_len, const void * b, size_t b_len) {
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(a), bb = reinterpret_cast<uintptr_t>(b);
+    return ab < bb ? (bb - ab) < a_len : (ab - bb) < b_len;
+}
+
+static ggml_status ggml_backend_freerknpu_compute_mul_mat_group(
+        freerknpu_ctx * ctx, ggml_tensor * const * ops, uint32_t count) {
+    freerknpu_device * dev = ctx->dev.get();
+    const ggml_tensor * a = ops[0]->src[1];
+    const uint32_t m = static_cast<uint32_t>(a->ne[1]);
+    ggml_backend_buffer_t wbuf = ops[0]->src[0]->view_src ? ops[0]->src[0]->view_src->buffer : ops[0]->src[0]->buffer;
+    auto * cache = static_cast<freerknpu_buf_ctx *>(wbuf->context);
+    std::unique_lock<std::mutex> weight_lock(cache->mu);
+
+    const freerknpu_weight * pws[4]{};
+    float * outs[4]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const ggml_tensor * w = ops[i]->src[0];
+        const freerknpu_weight * pw = find_weight(cache, w);
+        if (!pw) {
+            std::vector<int8_t> q;
+            std::vector<float> scales;
+            if (!quantize_weight_rows_i8(w, q, scales)) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            pw = prepare_weight_i8(cache, w, q.data(), scales.data());
+            if (!pw) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+        pws[i] = pw;
+        outs[i] = static_cast<float *>(ops[i]->data);
+    }
+    const int rc = freerknpu_matmul_prepared_i8_multi(dev, m, static_cast<const float *>(a->data), count, pws, outs);
+    if (rc != 0) {
+        GGML_LOG_ERROR("FreeRKNPU: matmul failed (%d)\n", rc);
+        return GGML_STATUS_FAILED;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool can_batch_q8_mul_mat(const ggml_tensor * op, ggml_backend_buffer_t & shared_wbuf) {
+    if (!freerknpu_supports_mul_mat(op) || op->src[0]->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0], * a = op->src[1];
+    for (const ggml_tensor * t : { w, a, op }) {
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (!t->data || (buf && !ggml_backend_buffer_is_host(buf))) {
+            return false;
+        }
+    }
+    if (ranges_overlap(w->data, ggml_nbytes(w), op->data, ggml_nbytes(op)) ||
+        ranges_overlap(a->data, ggml_nbytes(a), op->data, ggml_nbytes(op))) {
+        return false;
+    }
+    ggml_backend_buffer_t wbuf = w->view_src ? w->view_src->buffer : w->buffer;
+    if (!wbuf || wbuf->buft != ggml_backend_freerknpu_buffer_type() ||
+        ggml_backend_buffer_get_usage(wbuf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    if (!shared_wbuf) {
+        shared_wbuf = wbuf;
+    }
+    return wbuf == shared_wbuf;
+}
+
+static bool freerknpu_supports_swiglu(const ggml_tensor * op) {
+    return op->op == GGML_OP_GLU && ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
+           op->src[0] && op->src[1] &&
+           op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
+           ggml_are_same_shape(op->src[0], op) && ggml_are_same_shape(op->src[1], op);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_swiglu(ggml_tensor * op) {
+    if (!freerknpu_supports_swiglu(op)) {
+        return GGML_STATUS_FAILED;
+    }
+    const auto * g = static_cast<const float *>(op->src[0]->data);
+    const auto * u = static_cast<const float *>(op->src[1]->data);
+    auto * d = static_cast<float *>(op->data);
+    const size_t total = static_cast<size_t>(ggml_nelements(op));
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(4) if (total >= 32768)
+#endif
+    for (size_t idx = 0; idx < total; ++idx) {
+        d[idx] = (g[idx] / (1.0f + std::exp(-g[idx]))) * u[idx];
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_status ggml_backend_freerknpu_compute_ffn_swiglu(
+        freerknpu_ctx * ctx, ggml_tensor * op_g, ggml_tensor * op_u, ggml_tensor * op_d) {
+    freerknpu_device * dev = ctx->dev.get();
+    const ggml_tensor * a = op_g->src[1];
+    const uint32_t m = static_cast<uint32_t>(a->ne[1]);
+    ggml_backend_buffer_t wbuf = op_g->src[0]->view_src ? op_g->src[0]->view_src->buffer : op_g->src[0]->buffer;
+    auto * cache = static_cast<freerknpu_buf_ctx *>(wbuf->context);
+    std::unique_lock<std::mutex> weight_lock(cache->mu);
+
+    const ggml_tensor * ws[3] = { op_g->src[0], op_u->src[0], op_d->src[0] };
+    const freerknpu_weight * pws[3]{};
+    for (int i = 0; i < 3; ++i) {
+        const freerknpu_weight * pw = find_weight(cache, ws[i]);
+        if (!pw) {
+            std::vector<int8_t> q;
+            std::vector<float> scales;
+            if (!quantize_weight_rows_i8(ws[i], q, scales)) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            pw = prepare_weight_i8(cache, ws[i], q.data(), scales.data());
+            if (!pw) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+        pws[i] = pw;
+    }
+    const int rc = freerknpu_ffn_swiglu_i8(
+        dev, m, static_cast<const float *>(a->data), pws[0], pws[1], pws[2], static_cast<float *>(op_d->data));
+    if (rc != 0) {
+        GGML_LOG_ERROR("FreeRKNPU: fused ffn swiglu failed (%d)\n", rc);
+        return GGML_STATUS_FAILED;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool tensor_used_after(const ggml_cgraph * graph, int after, const ggml_tensor * t) {
+    for (int k = after + 1; k < graph->n_nodes; ++k) {
+        const ggml_tensor * node = graph->nodes[k];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (node->src[s] == t) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
@@ -411,7 +636,83 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             case GGML_OP_TRANSPOSE:
             case GGML_OP_PERMUTE:
                 continue;
+            case GGML_OP_GLU: {
+                const ggml_status status = ggml_backend_freerknpu_compute_swiglu(op);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                break;
+            }
             case GGML_OP_MUL_MAT: {
+                // Match fused SwiGLU FFN: gate(w_g, x) -> up(w_u, x) -> swiglu(gate, up) -> down(w_d, swiglu).
+                ggml_backend_buffer_t ffn_wbuf = nullptr;
+                if (i + 3 < graph->n_nodes && can_batch_q8_mul_mat(op, ffn_wbuf)) {
+                    ggml_tensor * op1 = graph->nodes[i + 1];
+                    ggml_tensor * op2 = graph->nodes[i + 2];
+                    ggml_tensor * op3 = graph->nodes[i + 3];
+                    if (op1->op == GGML_OP_MUL_MAT && (op1->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                        op2->op == GGML_OP_GLU && (op2->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                        op3->op == GGML_OP_MUL_MAT && (op3->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                        op1->src[1]->data == op->src[1]->data &&
+                        op1->src[1]->ne[0] == op->src[1]->ne[0] && op1->src[1]->ne[1] == op->src[1]->ne[1] &&
+                        op->src[0]->ne[1] == op1->src[0]->ne[1] &&
+                        freerknpu_supports_swiglu(op2) &&
+                        ((op2->src[0] == op && op2->src[1] == op1) || (op2->src[0] == op1 && op2->src[1] == op)) &&
+                        op3->src[1] == op2 &&
+                        can_batch_q8_mul_mat(op1, ffn_wbuf) && can_batch_q8_mul_mat(op3, ffn_wbuf) &&
+                        !ranges_overlap(op->src[1]->data, ggml_nbytes(op->src[1]), op3->data, ggml_nbytes(op3)) &&
+                        !tensor_used_after(graph, i + 2, op) &&
+                        !tensor_used_after(graph, i + 2, op1) &&
+                        !tensor_used_after(graph, i + 3, op2)) {
+                        ggml_tensor * op_g = (op2->src[0] == op) ? op : op1;
+                        ggml_tensor * op_u = (op2->src[0] == op) ? op1 : op;
+                        const ggml_status status = ggml_backend_freerknpu_compute_ffn_swiglu(ctx, op_g, op_u, op3);
+                        if (status != GGML_STATUS_SUCCESS) {
+                            return status;
+                        }
+                        i += 3;
+                        break;
+                    }
+                }
+                ggml_backend_buffer_t shared_wbuf = nullptr;
+                if (can_batch_q8_mul_mat(op, shared_wbuf)) {
+                    ggml_tensor * group[4] = { op };
+                    uint32_t count = 1;
+                    int last_idx = i;
+                    for (int j = i + 1; j < graph->n_nodes && count < 4; ++j) {
+                        ggml_tensor * nxt = graph->nodes[j];
+                        if (ggml_is_empty(nxt) || !(nxt->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                            nxt->op == GGML_OP_NONE || nxt->op == GGML_OP_RESHAPE || nxt->op == GGML_OP_VIEW ||
+                            nxt->op == GGML_OP_TRANSPOSE || nxt->op == GGML_OP_PERMUTE) {
+                            continue;
+                        }
+                        if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1]->data != op->src[1]->data ||
+                            nxt->src[1]->ne[0] != op->src[1]->ne[0] || nxt->src[1]->ne[1] != op->src[1]->ne[1] ||
+                            !can_batch_q8_mul_mat(nxt, shared_wbuf)) {
+                            break;
+                        }
+                        bool overlap = false;
+                        for (uint32_t g = 0; g < count; ++g) {
+                            if (ranges_overlap(group[g]->data, ggml_nbytes(group[g]), nxt->data, ggml_nbytes(nxt))) {
+                                overlap = true;
+                                break;
+                            }
+                        }
+                        if (overlap) {
+                            break;
+                        }
+                        group[count++] = nxt;
+                        last_idx = j;
+                    }
+                    if (count > 1) {
+                        const ggml_status status = ggml_backend_freerknpu_compute_mul_mat_group(ctx, group, count);
+                        if (status != GGML_STATUS_SUCCESS) {
+                            return status;
+                        }
+                        i = last_idx;
+                        break;
+                    }
+                }
                 const ggml_status status = ggml_backend_freerknpu_compute_mul_mat(ctx, op);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -514,6 +815,8 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
             return true;
         case GGML_OP_MUL_MAT:
             return freerknpu_supports_mul_mat(op);
+        case GGML_OP_GLU:
+            return freerknpu_supports_swiglu(op);
         default:
             return false;
     }

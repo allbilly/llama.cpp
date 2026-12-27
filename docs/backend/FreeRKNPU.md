@@ -116,7 +116,7 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 ## Limitations
 
 - Operations that request a specific activation or accumulator precision stay on the CPU.
-- Q8_0 requires `K` divisible by 32. FreeRKNPU expands Q8_0 weights to F16 on a cache miss or when caching is unavailable. Other quantized weights stay on the CPU.
+- Q8_0 requires `K` divisible by 32. FreeRKNPU requantizes Q8_0 weight rows to per-row scaled INT8 on a cache miss (or when caching is unavailable) and runs native W8A8 INT8 matmul (including fused SwiGLU FFN when applicable). Other quantized weights stay on the CPU.
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
 - FreeRKNPU caches prepared model weights. Keep the mapped file and its permissions unchanged while the model is loaded. If the backend cannot verify a read-only file mapping, it keeps a copy of the original weight bytes to detect changes.
 - `FREERKNPU_DRIVER=rknpu-exclusive` holds an advisory lock for the session. Other FreeRKNPU processes can open the device but must wait to submit work in shared mode. A competing exclusive lock request fails.
