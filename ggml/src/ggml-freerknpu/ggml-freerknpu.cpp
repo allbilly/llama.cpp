@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -1762,7 +1763,7 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                 }
             }
             constexpr int MAX_T = 4;
-            const int nt = (int64_t(j_len) * n_kv_k * dk >= 131072) ? MAX_T : 1;
+            const int nt = (int64_t(j_len) * n_h * dk >= 131072) ? MAX_T : 1;
             float mx_t[MAX_T][64];
             float l_t[MAX_T][64];
             ctx->fa_s.resize(size_t(j_len) * n_h);
@@ -1943,14 +1944,16 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
 
 #ifdef GGML_USE_OPENMP
             if (nt > 1) {
-                #pragma omp parallel num_threads(nt)
-                {
-                    run_splitk(omp_get_thread_num(), omp_get_num_threads());
+                #pragma omp parallel for num_threads(nt)
+                for (int t = 0; t < nt; ++t) {
+                    run_splitk(t, nt);
                 }
             } else
 #endif
             {
-                run_splitk(0, 1);
+                for (int t = 0; t < nt; ++t) {
+                    run_splitk(t, nt);
+                }
             }
 
             for (int h = 0; h < n_h; ++h) {
@@ -3363,6 +3366,16 @@ static ggml_status ggml_backend_freerknpu_compute_cpy(ggml_tensor * dst) {
         }
         return GGML_STATUS_SUCCESS;
     }
+    // Pack the last three convolution samples per channel into flat state.
+    if (s_f32 && d_f32 && s0->ne[0] == 3 && s0->nb[0] == sizeof(float) &&
+        ggml_is_matrix(s0) && ggml_is_contiguous(dst)) {
+        const char * src = static_cast<const char *>(s0->data);
+        float * out = static_cast<float *>(dst->data);
+        for (int64_t r = 0; r < s0->ne[1]; ++r) {
+            std::memcpy(out + 3*r, src + r*s0->nb[1], 3*sizeof(float));
+        }
+        return GGML_STATUS_SUCCESS;
+    }
     if (s_f32 && d_f32 && ggml_are_same_shape(s0, dst)) {
         const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
         if (s0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
@@ -3474,6 +3487,24 @@ static ggml_status ggml_backend_freerknpu_compute_concat(ggml_tensor * dst) {
     const ggml_tensor * s0 = dst->src[0], * s1 = dst->src[1];
     const int32_t dim = ggml_get_op_params_i32(dst, 0);
     const int64_t ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    if (dim == 0 && s0->ne[0] == 3 && s1->ne[0] == 1 && ggml_is_contiguous(s0) &&
+        ggml_is_contiguous(s1) && ggml_is_contiguous(dst)) {
+        const float * history = static_cast<const float *>(s0->data);
+        const float * input = static_cast<const float *>(s1->data);
+        float * out = static_cast<float *>(dst->data);
+        const int64_t rows = ne1 * ne2 * ne3;
+        int64_t r = 0;
+        for (; r + 4 <= rows; r += 4) {
+            const float32x4x3_t h = vld3q_f32(history + 3*r);
+            const float32x4x4_t window = {{h.val[0], h.val[1], h.val[2], vld1q_f32(input + r)}};
+            vst4q_f32(out + 4*r, window);
+        }
+        for (; r < rows; ++r) {
+            std::memcpy(out + 4*r, history + 3*r, 3*sizeof(float));
+            out[4*r + 3] = input[r];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
     if (dim == 0) {
         const size_t x1_off = size_t(s0->ne[0]) * sizeof(float);
         for (int64_t i3 = 0; i3 < ne3; ++i3) {
@@ -3786,7 +3817,8 @@ static ggml_status ggml_backend_freerknpu_compute_rope(freerknpu_ctx * ctx, ggml
         rc.cos_tab.clear();
         rc.sin_tab.clear();
     }
-    if ((!is_mrope || uniform_mrope) && max_p >= 0 && max_p < 131072) {
+    // During decode, use cached positions or compute just the missing position.
+    if (n_tok > 1 && (!is_mrope || uniform_mrope) && max_p >= 0 && max_p < 131072) {
         const int old_pos = static_cast<int>(rc.cos_tab.size() / size_t(half));
         if (max_p + 1 > old_pos) {
             const int new_pos = std::min(131072, std::max(max_p + 1, std::max(512, old_pos * 2)));
@@ -4923,11 +4955,30 @@ static bool is_deferrable_post_op(const ggml_tensor * t) {
 
 static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<freerknpu_ctx *>(backend->context);
+    static const bool prof_on = []() {
+        const char * e = std::getenv("FREERKNPU_PROFILE");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    using clk = std::chrono::steady_clock;
+    struct prof_stat {
+        double us = 0.0;
+        int cnt = 0;
+    };
+    std::unordered_map<std::string, prof_stat> pmap;
+    auto t_graph0 = prof_on ? clk::now() : clk::time_point{};
+    auto rec_op = [&](const char * name, clk::time_point t0) {
+        if (!prof_on) return;
+        double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+        auto & s = pmap[name];
+        s.us += us;
+        s.cnt += 1;
+    };
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * op = graph->nodes[i];
         if (is_view_or_empty(op)) {
             continue;
         }
+        auto t0 = prof_on ? clk::now() : clk::time_point{};
 #if defined(__aarch64__) && defined(__ARM_NEON)
         // Fuse GATED_DELTA_NET + CPY(new_state, state_dst) to write state directly in-place.
         if (op->op == GGML_OP_GATED_DELTA_NET) {
@@ -4972,6 +5023,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
             }
+            rec_op(s_out_ovr ? "GDN_FUSED" : "GDN", t0);
             i = skip_to;
             continue;
         }
@@ -4983,6 +5035,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("RMS_MUL", t0);
                 i += 1;
                 continue;
             }
@@ -4998,6 +5051,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("SSM_SILU", t0);
                 i += 1;
                 continue;
             }
@@ -5029,6 +5083,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("MOE_FFN_GLU", t0);
                 i += 3;
                 continue;
             }
@@ -5038,6 +5093,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
             }
+            rec_op(ggml_op_name(op->op), t0);
             continue;
         }
 
@@ -5066,6 +5122,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("FFN_GLU", t0);
                 i += 3;
                 continue;
             }
@@ -5099,6 +5156,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                     if (status != GGML_STATUS_SUCCESS) {
                         return status;
                     }
+                    rec_op("FFN_GEGLU", t0);
                     i += 4;
                     continue;
                 }
@@ -5124,6 +5182,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("FFN_SPLIT", t0);
                 i += 2;
                 continue;
             }
@@ -5184,7 +5243,9 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+                rec_op("MM_GROUP", t0);
                 for (uint32_t d = 0; d < commit_def; ++d) {
+                    auto td0 = prof_on ? clk::now() : clk::time_point{};
                     ggml_tensor * dop = deferred[d];
 #if defined(__aarch64__) && defined(__ARM_NEON)
                     if (dop->op == GGML_OP_RMS_NORM && d + 1 < commit_def &&
@@ -5204,6 +5265,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                             if (st != GGML_STATUS_SUCCESS) {
                                 return st;
                             }
+                            rec_op("RMS_MUL", td0);
                             ++d;
                             continue;
                         }
@@ -5213,6 +5275,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                     if (st != GGML_STATUS_SUCCESS) {
                         return st;
                     }
+                    rec_op(ggml_op_name(dop->op), td0);
                 }
                 i = last_idx;
                 continue;
@@ -5222,6 +5285,19 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
         if (status != GGML_STATUS_SUCCESS) {
             return status;
         }
+        rec_op(use_inline_tiny_gemv(op->src[0], op->src[1]) ? "MM_TINY" : "MUL_MAT", t0);
+    }
+    if (prof_on) {
+        double tot = std::chrono::duration<double, std::micro>(clk::now() - t_graph0).count();
+        std::vector<std::pair<double, std::string>> rows;
+        for (auto & kv : pmap) rows.emplace_back(kv.second.us, kv.first);
+        std::sort(rows.rbegin(), rows.rend());
+        std::fprintf(stderr, "[PROF] graph=%d nodes total=%.2f ms :", graph->n_nodes, tot / 1000.0);
+        for (size_t r = 0; r < std::min<size_t>(10, rows.size()); ++r) {
+            const auto & st = pmap[rows[r].second];
+            std::fprintf(stderr, " %s=%d/%.2fms", rows[r].second.c_str(), st.cnt, st.us / 1000.0);
+        }
+        std::fprintf(stderr, "\n");
     }
     return GGML_STATUS_SUCCESS;
 }
