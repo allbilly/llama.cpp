@@ -5345,6 +5345,31 @@ static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
         }
     }
 
+    size_t total_rows = 0;
+    for (int64_t e = 0; e < n_as; ++e) {
+        total_rows += exp_rows[static_cast<size_t>(e)].size();
+    }
+    if (total_rows == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    ctx->moe_in_buf.resize(total_rows * k_in);
+    ctx->moe_out_buf.resize(total_rows * n_out);
+
+    std::vector<uint32_t> m_list;
+    std::vector<const float *> in_ptrs;
+    std::vector<float *> out_ptrs;
+    std::vector<const freerknpu_weight *> pwg_list, pwu_list, pwd_list;
+    std::vector<std::pair<int64_t, size_t>> scatter_map;
+    m_list.reserve(static_cast<size_t>(n_as));
+    in_ptrs.reserve(static_cast<size_t>(n_as));
+    out_ptrs.reserve(static_cast<size_t>(n_as));
+    pwg_list.reserve(static_cast<size_t>(n_as));
+    pwu_list.reserve(static_cast<size_t>(n_as));
+    pwd_list.reserve(static_cast<size_t>(n_as));
+    scatter_map.reserve(static_cast<size_t>(n_as));
+
+    size_t row_off = 0;
     for (int64_t e = 0; e < n_as; ++e) {
         const auto & rows = exp_rows[static_cast<size_t>(e)];
         if (rows.empty()) {
@@ -5356,32 +5381,44 @@ static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
         if (!pw_g || !pw_u || !pw_d) {
             return GGML_STATUS_FAILED;
         }
-        const size_t total = rows.size();
-        for (size_t off = 0; off < total; ) {
-            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(4096, total - off));
-            const uint32_t m_pad = (cnt >= 2 && cnt <= 4092) ? std::max<uint32_t>(8u, (cnt + 3u) & ~3u) : cnt;
-            ctx->moe_in_buf.resize(size_t(m_pad) * k_in);
-            ctx->moe_out_buf.resize(size_t(m_pad) * n_out);
+        for (size_t off = 0; off < rows.size(); ) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(128, rows.size() - off));
+            float * in_dst = ctx->moe_in_buf.data() + row_off * k_in;
+            float * out_dst = ctx->moe_out_buf.data() + row_off * n_out;
             for (uint32_t r = 0; r < cnt; ++r) {
                 const int64_t slot = rows[off + r].first, t = rows[off + r].second;
                 const char * src_r = static_cast<const char *>(a->data) + (slot % na1) * a->nb[1] + t * a->nb[2];
-                std::memcpy(ctx->moe_in_buf.data() + size_t(r) * k_in, src_r, size_t(k_in) * sizeof(float));
+                std::memcpy(in_dst + size_t(r) * k_in, src_r, size_t(k_in) * sizeof(float));
             }
-            if (m_pad > cnt) {
-                std::memset(ctx->moe_in_buf.data() + size_t(cnt) * k_in, 0, size_t(m_pad - cnt) * k_in * sizeof(float));
-            }
-            const int rc = freerknpu_ffn_glu_i8(
-                dev, m_pad, ctx->moe_in_buf.data(), pw_g, pw_u, pw_d, glu_op, ctx->moe_out_buf.data());
-            if (rc != 0) {
-                GGML_LOG_ERROR("FreeRKNPU: fused moe ffn glu failed (%d)\n", rc);
-                return GGML_STATUS_FAILED;
-            }
-            for (uint32_t r = 0; r < cnt; ++r) {
-                const int64_t slot = rows[off + r].first, t = rows[off + r].second;
-                char * dst_r = static_cast<char *>(op_d->data) + slot * op_d->nb[1] + t * op_d->nb[2];
-                std::memcpy(dst_r, ctx->moe_out_buf.data() + size_t(r) * n_out, size_t(n_out) * sizeof(float));
-            }
+            m_list.push_back(cnt);
+            in_ptrs.push_back(in_dst);
+            out_ptrs.push_back(out_dst);
+            pwg_list.push_back(pw_g);
+            pwu_list.push_back(pw_u);
+            pwd_list.push_back(pw_d);
+            scatter_map.emplace_back(e, off);
+            row_off += cnt;
             off += cnt;
+        }
+    }
+
+    const int rc = freerknpu_moe_ffn_glu_batched_i8(
+        dev, static_cast<uint32_t>(m_list.size()), m_list.data(), in_ptrs.data(),
+        pwg_list.data(), pwu_list.data(), pwd_list.data(), glu_op, out_ptrs.data());
+    if (rc != 0) {
+        GGML_LOG_ERROR("FreeRKNPU: batched prefill moe ffn glu failed (%d)\n", rc);
+        return GGML_STATUS_FAILED;
+    }
+
+    for (size_t ci = 0; ci < m_list.size(); ++ci) {
+        const auto & rows = exp_rows[static_cast<size_t>(scatter_map[ci].first)];
+        const size_t off = scatter_map[ci].second;
+        const uint32_t cnt = m_list[ci];
+        const float * out_src = out_ptrs[ci];
+        for (uint32_t r = 0; r < cnt; ++r) {
+            const int64_t slot = rows[off + r].first, t = rows[off + r].second;
+            char * dst_r = static_cast<char *>(op_d->data) + slot * op_d->nb[1] + t * op_d->nb[2];
+            std::memcpy(dst_r, out_src + size_t(r) * n_out, size_t(n_out) * sizeof(float));
         }
     }
     return GGML_STATUS_SUCCESS;
