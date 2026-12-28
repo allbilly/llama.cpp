@@ -930,6 +930,31 @@ static inline float32x4_t sigmoid_f32x4(float32x4_t x) {
     return fast_rcp_f32x4(vaddq_f32(vdupq_n_f32(1.0f),
                                     fast_exp2_f32x4(vmulq_f32(x, vdupq_n_f32(-1.4426950408889634f)))));
 }
+
+static inline float32x4_t fast_log_f32x4(float32x4_t y) {
+    const int32x4_t xi = vreinterpretq_s32_f32(y);
+    const int32x4_t e_i = vsubq_s32(vshrq_n_s32(vaddq_s32(xi, vdupq_n_s32(0x004afb0d)), 23), vdupq_n_s32(127));
+    const float32x4_t m = vreinterpretq_f32_s32(vsubq_s32(xi, vshlq_n_s32(e_i, 23)));
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t d = vaddq_f32(m, one);
+    float32x4_t inv = vrecpeq_f32(d);
+    inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+    inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+    const float32x4_t u = vmulq_f32(vsubq_f32(m, one), inv);
+    const float32x4_t u2 = vmulq_f32(u, u);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.2f), u2, vdupq_n_f32(0.142857149f));
+    p = vfmaq_f32(vdupq_n_f32(0.333333343f), u2, p);
+    p = vfmaq_f32(one, u2, p);
+    return vfmaq_f32(vmulq_f32(vcvtq_f32_s32(e_i), vdupq_n_f32(0.6931471805599453f)),
+                     vmulq_f32(vaddq_f32(u, u), p), one);
+}
+
+static inline float32x4_t softplus_f32x4(float32x4_t x) {
+    const float32x4_t e = fast_exp_f32x4(vminq_f32(x, vdupq_n_f32(20.0f)));
+    const float32x4_t lp = fast_log_f32x4(vaddq_f32(vdupq_n_f32(1.0f), e));
+    const float32x4_t mid = vbslq_f32(vcltq_f32(x, vdupq_n_f32(-15.0f)), e, lp);
+    return vbslq_f32(vcgtq_f32(x, vdupq_n_f32(20.0f)), x, mid);
+}
 #endif
 
 static int to_freerknpu_glu_op(ggml_glu_op gop) {
@@ -2934,6 +2959,9 @@ static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
                     y[i] = x[i] > 0.0f ? x[i] : 0.0f;
                 }
             } else {
+                for (; i + 4 <= ne0; i += 4) {
+                    vst1q_f32(y + i, softplus_f32x4(vld1q_f32(x + i)));
+                }
                 for (; i < ne0; ++i) {
                     const float v = x[i];
                     y[i] = v > 20.0f ? v : std::log1p(std::exp(v));
@@ -2988,69 +3016,99 @@ static ggml_status ggml_backend_freerknpu_compute_ssm_conv(ggml_tensor * op, ggm
             char * d_seq = static_cast<char *>(dst->data) + i3 * dst->nb[2];
             if (nc == 4) {
                 const int64_t r1_4 = r0 + ((r1 - r0) & ~int64_t(3));
-                // Tile channels x tokens (64 x 64) and transpose 4x4 in NEON registers for contiguous stores.
-                for (int64_t cb = r0; cb < r1_4; cb += 64) {
-                    const int64_t cb_end = std::min<int64_t>(cb + 64, r1_4);
-                    for (int64_t tb = 0; tb < n_t; tb += 64) {
-                        const int64_t tb_end = std::min<int64_t>(tb + 64, n_t);
-                        for (int64_t i1 = cb; i1 < cb_end; i1 += 4) {
-                            const float * s0 = reinterpret_cast<const float *>(s_seq + (i1 + 0) * s_nb1);
-                            const float * s1 = reinterpret_cast<const float *>(s_seq + (i1 + 1) * s_nb1);
-                            const float * s2 = reinterpret_cast<const float *>(s_seq + (i1 + 2) * s_nb1);
-                            const float * s3 = reinterpret_cast<const float *>(s_seq + (i1 + 3) * s_nb1);
-                            const float32x4_t k0 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 0) * c_nb1));
-                            const float32x4_t k1 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 1) * c_nb1));
-                            const float32x4_t k2 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 2) * c_nb1));
-                            const float32x4_t k3 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 3) * c_nb1));
-                            int64_t t = tb;
-                            for (; t + 4 <= tb_end; t += 4) {
-                                float32x4_t v0 = vmulq_laneq_f32(vld1q_f32(s0 + t), k0, 0);
-                                v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 1), k0, 1);
-                                v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 2), k0, 2);
-                                v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 3), k0, 3);
-                                float32x4_t v1 = vmulq_laneq_f32(vld1q_f32(s1 + t), k1, 0);
-                                v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 1), k1, 1);
-                                v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 2), k1, 2);
-                                v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 3), k1, 3);
-                                float32x4_t v2 = vmulq_laneq_f32(vld1q_f32(s2 + t), k2, 0);
-                                v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 1), k2, 1);
-                                v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 2), k2, 2);
-                                v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 3), k2, 3);
-                                float32x4_t v3 = vmulq_laneq_f32(vld1q_f32(s3 + t), k3, 0);
-                                v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 1), k3, 1);
-                                v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 2), k3, 2);
-                                v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 3), k3, 3);
-                                if (apply_silu) {
-                                    v0 = silu_f32x4(v0);
-                                    v1 = silu_f32x4(v1);
-                                    v2 = silu_f32x4(v2);
-                                    v3 = silu_f32x4(v3);
+                if (n_t == 1) {
+                    float * d0 = reinterpret_cast<float *>(d_seq);
+                    for (int64_t i1 = r0; i1 < r1_4; i1 += 4) {
+                        const float32x4_t p0 = vmulq_f32(
+                            vld1q_f32(reinterpret_cast<const float *>(s_seq + (i1 + 0) * s_nb1)),
+                            vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 0) * c_nb1)));
+                        const float32x4_t p1 = vmulq_f32(
+                            vld1q_f32(reinterpret_cast<const float *>(s_seq + (i1 + 1) * s_nb1)),
+                            vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 1) * c_nb1)));
+                        const float32x4_t p2 = vmulq_f32(
+                            vld1q_f32(reinterpret_cast<const float *>(s_seq + (i1 + 2) * s_nb1)),
+                            vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 2) * c_nb1)));
+                        const float32x4_t p3 = vmulq_f32(
+                            vld1q_f32(reinterpret_cast<const float *>(s_seq + (i1 + 3) * s_nb1)),
+                            vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 3) * c_nb1)));
+                        float32x4_t vt = vpaddq_f32(vpaddq_f32(p0, p1), vpaddq_f32(p2, p3));
+                        if (apply_silu) {
+                            vt = silu_f32x4(vt);
+                        }
+                        vst1q_f32(d0 + i1, vt);
+                    }
+                } else {
+                    // Stage 16x32 outputs in L1 to avoid 4-way set-aliasing on large power-of-2 channel strides.
+                    alignas(64) float out_tile[16][36];
+                    for (int64_t cb = r0; cb < r1_4; cb += 32) {
+                        const int64_t cb_len = std::min<int64_t>(32, r1_4 - cb);
+                        for (int64_t tb = 0; tb < n_t; tb += 16) {
+                            const int64_t tb_len = std::min<int64_t>(16, n_t - tb);
+                            const int64_t tb_len4 = tb_len & ~int64_t(3);
+                            for (int64_t ci = 0; ci < cb_len; ci += 4) {
+                                const int64_t i1 = cb + ci;
+                                const float * s0 = reinterpret_cast<const float *>(s_seq + (i1 + 0) * s_nb1);
+                                const float * s1 = reinterpret_cast<const float *>(s_seq + (i1 + 1) * s_nb1);
+                                const float * s2 = reinterpret_cast<const float *>(s_seq + (i1 + 2) * s_nb1);
+                                const float * s3 = reinterpret_cast<const float *>(s_seq + (i1 + 3) * s_nb1);
+                                const float32x4_t k0 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 0) * c_nb1));
+                                const float32x4_t k1 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 1) * c_nb1));
+                                const float32x4_t k2 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 2) * c_nb1));
+                                const float32x4_t k3 = vld1q_f32(reinterpret_cast<const float *>(c_base + (i1 + 3) * c_nb1));
+                                int64_t dt = 0;
+                                for (; dt < tb_len4; dt += 4) {
+                                    const int64_t t = tb + dt;
+                                    float32x4_t v0 = vmulq_laneq_f32(vld1q_f32(s0 + t), k0, 0);
+                                    v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 1), k0, 1);
+                                    v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 2), k0, 2);
+                                    v0 = vfmaq_laneq_f32(v0, vld1q_f32(s0 + t + 3), k0, 3);
+                                    float32x4_t v1 = vmulq_laneq_f32(vld1q_f32(s1 + t), k1, 0);
+                                    v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 1), k1, 1);
+                                    v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 2), k1, 2);
+                                    v1 = vfmaq_laneq_f32(v1, vld1q_f32(s1 + t + 3), k1, 3);
+                                    float32x4_t v2 = vmulq_laneq_f32(vld1q_f32(s2 + t), k2, 0);
+                                    v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 1), k2, 1);
+                                    v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 2), k2, 2);
+                                    v2 = vfmaq_laneq_f32(v2, vld1q_f32(s2 + t + 3), k2, 3);
+                                    float32x4_t v3 = vmulq_laneq_f32(vld1q_f32(s3 + t), k3, 0);
+                                    v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 1), k3, 1);
+                                    v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 2), k3, 2);
+                                    v3 = vfmaq_laneq_f32(v3, vld1q_f32(s3 + t + 3), k3, 3);
+                                    if (apply_silu) {
+                                        v0 = silu_f32x4(v0);
+                                        v1 = silu_f32x4(v1);
+                                        v2 = silu_f32x4(v2);
+                                        v3 = silu_f32x4(v3);
+                                    }
+                                    float32x4_t tr0 = vtrn1q_f32(v0, v1);
+                                    float32x4_t tr1 = vtrn2q_f32(v0, v1);
+                                    float32x4_t tr2 = vtrn1q_f32(v2, v3);
+                                    float32x4_t tr3 = vtrn2q_f32(v2, v3);
+                                    vst1q_f32(out_tile[dt + 0] + ci,
+                                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(tr0), vreinterpretq_f64_f32(tr2))));
+                                    vst1q_f32(out_tile[dt + 1] + ci,
+                                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(tr1), vreinterpretq_f64_f32(tr3))));
+                                    vst1q_f32(out_tile[dt + 2] + ci,
+                                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(tr0), vreinterpretq_f64_f32(tr2))));
+                                    vst1q_f32(out_tile[dt + 3] + ci,
+                                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(tr1), vreinterpretq_f64_f32(tr3))));
                                 }
-                                float32x4_t tr0 = vtrn1q_f32(v0, v1);
-                                float32x4_t tr1 = vtrn2q_f32(v0, v1);
-                                float32x4_t tr2 = vtrn1q_f32(v2, v3);
-                                float32x4_t tr3 = vtrn2q_f32(v2, v3);
-                                vst1q_f32(reinterpret_cast<float *>(d_seq + (t + 0) * d_nb1) + i1,
-                                          vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(tr0), vreinterpretq_f64_f32(tr2))));
-                                vst1q_f32(reinterpret_cast<float *>(d_seq + (t + 1) * d_nb1) + i1,
-                                          vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(tr1), vreinterpretq_f64_f32(tr3))));
-                                vst1q_f32(reinterpret_cast<float *>(d_seq + (t + 2) * d_nb1) + i1,
-                                          vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(tr0), vreinterpretq_f64_f32(tr2))));
-                                vst1q_f32(reinterpret_cast<float *>(d_seq + (t + 3) * d_nb1) + i1,
-                                          vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(tr1), vreinterpretq_f64_f32(tr3))));
+                                for (; dt < tb_len; ++dt) {
+                                    const int64_t t = tb + dt;
+                                    const float32x4_t p0 = vmulq_f32(vld1q_f32(s0 + t), k0);
+                                    const float32x4_t p1 = vmulq_f32(vld1q_f32(s1 + t), k1);
+                                    const float32x4_t p2 = vmulq_f32(vld1q_f32(s2 + t), k2);
+                                    const float32x4_t p3 = vmulq_f32(vld1q_f32(s3 + t), k3);
+                                    float32x4_t vt = vpaddq_f32(vpaddq_f32(p0, p1), vpaddq_f32(p2, p3));
+                                    if (apply_silu) {
+                                        vt = silu_f32x4(vt);
+                                    }
+                                    vst1q_f32(out_tile[dt] + ci, vt);
+                                }
                             }
-                            for (; t < tb_end; ++t) {
-                                alignas(16) float tmp[4] = {
-                                    vaddvq_f32(vmulq_f32(vld1q_f32(s0 + t), k0)),
-                                    vaddvq_f32(vmulq_f32(vld1q_f32(s1 + t), k1)),
-                                    vaddvq_f32(vmulq_f32(vld1q_f32(s2 + t), k2)),
-                                    vaddvq_f32(vmulq_f32(vld1q_f32(s3 + t), k3)),
-                                };
-                                float32x4_t vt = vld1q_f32(tmp);
-                                if (apply_silu) {
-                                    vt = silu_f32x4(vt);
-                                }
-                                vst1q_f32(reinterpret_cast<float *>(d_seq + t * d_nb1) + i1, vt);
+                            for (int64_t dt = 0; dt < tb_len; ++dt) {
+                                std::memcpy(reinterpret_cast<float *>(d_seq + (tb + dt) * d_nb1) + cb,
+                                            out_tile[dt], static_cast<size_t>(cb_len) * sizeof(float));
                             }
                         }
                     }
@@ -3096,6 +3154,162 @@ static ggml_status ggml_backend_freerknpu_compute_ssm_conv(ggml_tensor * op, ggm
 #endif
     {
         run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+// Single-pass token-major CONCAT(state[3,C,n_s], x_T[n_t,C,n_s]) + state CPY + 4-tap SSM_CONV + optional SILU.
+static ggml_status ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
+        const ggml_tensor * st_in_t, const ggml_tensor * x_tr_t, ggml_tensor * st_out_t,
+        const ggml_tensor * conv_w, ggml_tensor * dst, bool apply_silu) {
+    const int64_t C = x_tr_t->ne[1], n_t = x_tr_t->ne[0], n_s = x_tr_t->ne[2];
+    const size_t x_tok_stride = x_tr_t->nb[0];
+    const size_t d_tok_stride = dst->nb[1];
+    const float * w_base = static_cast<const float *>(conv_w->data);
+
+    if (n_t == 1) {
+        const int nw = (n_s * C >= 32768) ? std::min<int>(4, static_cast<int>(C / 4)) : 1;
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            const float * st_in = reinterpret_cast<const float *>(static_cast<const char *>(st_in_t->data) + i3 * st_in_t->nb[2]);
+            const float * x_in = reinterpret_cast<const float *>(static_cast<const char *>(x_tr_t->data) + i3 * x_tr_t->nb[2]);
+            float * out = reinterpret_cast<float *>(static_cast<char *>(dst->data) + i3 * dst->nb[2]);
+            float * st_out = st_out_t ? reinterpret_cast<float *>(static_cast<char *>(st_out_t->data) + i3 * st_out_t->nb[1]) : nullptr;
+#ifdef GGML_USE_OPENMP
+            #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+            for (int64_t cb = 0; cb < C; cb += 256) {
+                const int64_t ce = std::min<int64_t>(cb + 256, C);
+                int64_t c = cb;
+                for (; c + 4 <= ce; c += 4) {
+                    const float32x4x3_t h = vld3q_f32(st_in + 3 * c);
+                    const float32x4_t x = vld1q_f32(x_in + c);
+                    const float32x4x4_t k = vld4q_f32(w_base + 4 * c);
+                    float32x4_t y = vmulq_f32(h.val[0], k.val[0]);
+                    y = vfmaq_f32(y, h.val[1], k.val[1]);
+                    y = vfmaq_f32(y, h.val[2], k.val[2]);
+                    y = vfmaq_f32(y, x,        k.val[3]);
+                    if (apply_silu) {
+                        y = silu_f32x4(y);
+                    }
+                    vst1q_f32(out + c, y);
+                    if (st_out) {
+                        const float32x4x3_t nh = {{ h.val[1], h.val[2], x }};
+                        vst3q_f32(st_out + 3 * c, nh);
+                    }
+                }
+                for (; c < ce; ++c) {
+                    const float h0 = st_in[3 * c + 0], h1 = st_in[3 * c + 1], h2 = st_in[3 * c + 2], xv = x_in[c];
+                    const float * kw = w_base + 4 * c;
+                    float y = h0 * kw[0] + h1 * kw[1] + h2 * kw[2] + xv * kw[3];
+                    if (apply_silu) {
+                        y = y / (1.0f + std::exp(-y));
+                    }
+                    out[c] = y;
+                    if (st_out) {
+                        st_out[3 * c + 0] = h1;
+                        st_out[3 * c + 1] = h2;
+                        st_out[3 * c + 2] = xv;
+                    }
+                }
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    constexpr int64_t CB = 256;
+    const int64_t n_cb = (C + CB - 1) / CB;
+    const int nw = (n_s * n_t * C >= 32768) ? std::min<int>(4, static_cast<int>(n_cb)) : 1;
+    for (int64_t i3 = 0; i3 < n_s; ++i3) {
+        const float * st_in = reinterpret_cast<const float *>(static_cast<const char *>(st_in_t->data) + i3 * st_in_t->nb[2]);
+        const char * x_seq = static_cast<const char *>(x_tr_t->data) + i3 * x_tr_t->nb[2];
+        char * d_seq = static_cast<char *>(dst->data) + i3 * dst->nb[2];
+        float * st_out = st_out_t ? reinterpret_cast<float *>(static_cast<char *>(st_out_t->data) + i3 * st_out_t->nb[1]) : nullptr;
+#ifdef GGML_USE_OPENMP
+        #pragma omp parallel num_threads(nw) if (nw > 1)
+#endif
+        {
+            alignas(64) float k0[CB], k1[CB], k2[CB], k3[CB];
+            alignas(64) float ring[4][CB];
+#ifdef GGML_USE_OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (int64_t bi = 0; bi < n_cb; ++bi) {
+                const int64_t cb = bi * CB;
+                const int64_t clen = std::min<int64_t>(CB, C - cb);
+                const int64_t clen4 = clen & ~int64_t(3);
+                for (int64_t c = 0; c < clen4; c += 4) {
+                    const float32x4x4_t kv = vld4q_f32(w_base + 4 * (cb + c));
+                    vst1q_f32(k0 + c, kv.val[0]);
+                    vst1q_f32(k1 + c, kv.val[1]);
+                    vst1q_f32(k2 + c, kv.val[2]);
+                    vst1q_f32(k3 + c, kv.val[3]);
+                    const float32x4x3_t hv = vld3q_f32(st_in + 3 * (cb + c));
+                    vst1q_f32(ring[0] + c, hv.val[0]);
+                    vst1q_f32(ring[1] + c, hv.val[1]);
+                    vst1q_f32(ring[2] + c, hv.val[2]);
+                }
+                for (int64_t c = clen4; c < clen; ++c) {
+                    const float * kw = w_base + 4 * (cb + c);
+                    k0[c] = kw[0]; k1[c] = kw[1]; k2[c] = kw[2]; k3[c] = kw[3];
+                    ring[0][c] = st_in[3 * (cb + c) + 0];
+                    ring[1][c] = st_in[3 * (cb + c) + 1];
+                    ring[2][c] = st_in[3 * (cb + c) + 2];
+                }
+                // Ring buffer keeps the last 3 inputs in L1 and makes exact in-place dst==src safe.
+                for (int64_t t = 0; t < n_t; ++t) {
+                    const float * p0 = ring[(t + 0) & 3];
+                    const float * p1 = ring[(t + 1) & 3];
+                    const float * p2 = ring[(t + 2) & 3];
+                    float * p3 = ring[(t + 3) & 3];
+                    const float * xin = reinterpret_cast<const float *>(x_seq + t * x_tok_stride) + cb;
+                    float * od = reinterpret_cast<float *>(d_seq + t * d_tok_stride) + cb;
+                    int64_t c = 0;
+                    for (; c + 8 <= clen; c += 8) {
+                        const float32x4_t x0 = vld1q_f32(xin + c);
+                        const float32x4_t x1 = vld1q_f32(xin + c + 4);
+                        vst1q_f32(p3 + c,     x0);
+                        vst1q_f32(p3 + c + 4, x1);
+                        float32x4_t y0 = vmulq_f32(vld1q_f32(p0 + c),     vld1q_f32(k0 + c));
+                        float32x4_t y1 = vmulq_f32(vld1q_f32(p0 + c + 4), vld1q_f32(k0 + c + 4));
+                        y0 = vfmaq_f32(y0, vld1q_f32(p1 + c),     vld1q_f32(k1 + c));
+                        y1 = vfmaq_f32(y1, vld1q_f32(p1 + c + 4), vld1q_f32(k1 + c + 4));
+                        y0 = vfmaq_f32(y0, vld1q_f32(p2 + c),     vld1q_f32(k2 + c));
+                        y1 = vfmaq_f32(y1, vld1q_f32(p2 + c + 4), vld1q_f32(k2 + c + 4));
+                        y0 = vfmaq_f32(y0, x0, vld1q_f32(k3 + c));
+                        y1 = vfmaq_f32(y1, x1, vld1q_f32(k3 + c + 4));
+                        if (apply_silu) {
+                            y0 = silu_f32x4(y0);
+                            y1 = silu_f32x4(y1);
+                        }
+                        vst1q_f32(od + c,     y0);
+                        vst1q_f32(od + c + 4, y1);
+                    }
+                    for (; c < clen; ++c) {
+                        const float xv = xin[c];
+                        p3[c] = xv;
+                        float y = p0[c] * k0[c] + p1[c] * k1[c] + p2[c] * k2[c] + xv * k3[c];
+                        if (apply_silu) {
+                            y = y / (1.0f + std::exp(-y));
+                        }
+                        od[c] = y;
+                    }
+                }
+                if (st_out) {
+                    const float * t0p = ring[(n_t + 0) & 3];
+                    const float * t1p = ring[(n_t + 1) & 3];
+                    const float * t2p = ring[(n_t + 2) & 3];
+                    for (int64_t c = 0; c < clen4; c += 4) {
+                        const float32x4x3_t nh = {{ vld1q_f32(t0p + c), vld1q_f32(t1p + c), vld1q_f32(t2p + c) }};
+                        vst3q_f32(st_out + 3 * (cb + c), nh);
+                    }
+                    for (int64_t c = clen4; c < clen; ++c) {
+                        st_out[3 * (cb + c) + 0] = t0p[c];
+                        st_out[3 * (cb + c) + 1] = t1p[c];
+                        st_out[3 * (cb + c) + 2] = t2p[c];
+                    }
+                }
+            }
+        }
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -3282,48 +3496,63 @@ static ggml_status ggml_backend_freerknpu_compute_repeat(ggml_tensor * dst) {
     return GGML_STATUS_SUCCESS;
 }
 
-// 4x4 NEON cache-tiled 2D transpose: dst[r * dst_ld + c] = src[c * src_ld + r].
+// 4x4 NEON L1-staged 2D transpose: dst[r * dst_ld + c] = src[c * src_ld + r].
 static void transpose_2d_f32_neon(
         const float * src, size_t src_ld, float * dst, size_t dst_ld, int64_t dst_rows, int64_t dst_cols) {
-    const int64_t r_tiles = (dst_rows + 63) / 64;
+    const int64_t r_tiles = (dst_rows + 15) / 16;
     const int nw = (dst_rows * dst_cols >= 32768) ? std::min<int>(4, static_cast<int>(r_tiles)) : 1;
 #ifdef GGML_USE_OPENMP
-    #pragma omp parallel for num_threads(nw) if (nw > 1)
+    #pragma omp parallel num_threads(nw) if (nw > 1)
 #endif
-    for (int64_t rt = 0; rt < r_tiles; ++rt) {
-        const int64_t rb = rt * 64;
-        const int64_t re = std::min<int64_t>(rb + 64, dst_rows);
-        const int64_t re4 = rb + ((re - rb) & ~int64_t(3));
-        for (int64_t cb = 0; cb < dst_cols; cb += 64) {
-            const int64_t ce = std::min<int64_t>(cb + 64, dst_cols);
-            const int64_t ce4 = cb + ((ce - cb) & ~int64_t(3));
-            for (int64_t r = rb; r < re4; r += 4) {
-                for (int64_t c = cb; c < ce4; c += 4) {
-                    float32x4_t v0 = vld1q_f32(src + (c + 0) * src_ld + r);
-                    float32x4_t v1 = vld1q_f32(src + (c + 1) * src_ld + r);
-                    float32x4_t v2 = vld1q_f32(src + (c + 2) * src_ld + r);
-                    float32x4_t v3 = vld1q_f32(src + (c + 3) * src_ld + r);
-                    float32x4_t t0 = vtrn1q_f32(v0, v1), t1 = vtrn2q_f32(v0, v1);
-                    float32x4_t t2 = vtrn1q_f32(v2, v3), t3 = vtrn2q_f32(v2, v3);
-                    vst1q_f32(dst + (r + 0) * dst_ld + c,
-                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
-                    vst1q_f32(dst + (r + 1) * dst_ld + c,
-                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
-                    vst1q_f32(dst + (r + 2) * dst_ld + c,
-                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
-                    vst1q_f32(dst + (r + 3) * dst_ld + c,
-                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+    {
+        alignas(64) float tile[16][20];
+#ifdef GGML_USE_OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t rt = 0; rt < r_tiles; ++rt) {
+            const int64_t rb = rt * 16;
+            const int64_t rlen = std::min<int64_t>(16, dst_rows - rb);
+            const int64_t rlen4 = rlen & ~int64_t(3);
+            for (int64_t cb = 0; cb < dst_cols; cb += 16) {
+                const int64_t clen = std::min<int64_t>(16, dst_cols - cb);
+                const int64_t clen4 = clen & ~int64_t(3);
+                // Stream 4 source rows at a time across rlen so 4-way L1D never conflicts on large src_ld.
+                for (int64_t cc = 0; cc < clen4; cc += 4) {
+                    const float * s0 = src + (cb + cc + 0) * src_ld + rb;
+                    const float * s1 = src + (cb + cc + 1) * src_ld + rb;
+                    const float * s2 = src + (cb + cc + 2) * src_ld + rb;
+                    const float * s3 = src + (cb + cc + 3) * src_ld + rb;
+                    for (int64_t rr = 0; rr < rlen4; rr += 4) {
+                        float32x4_t v0 = vld1q_f32(s0 + rr);
+                        float32x4_t v1 = vld1q_f32(s1 + rr);
+                        float32x4_t v2 = vld1q_f32(s2 + rr);
+                        float32x4_t v3 = vld1q_f32(s3 + rr);
+                        float32x4_t t0 = vtrn1q_f32(v0, v1), t1 = vtrn2q_f32(v0, v1);
+                        float32x4_t t2 = vtrn1q_f32(v2, v3), t3 = vtrn2q_f32(v2, v3);
+                        vst1q_f32(tile[rr + 0] + cc,
+                                  vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                        vst1q_f32(tile[rr + 1] + cc,
+                                  vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                        vst1q_f32(tile[rr + 2] + cc,
+                                  vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                        vst1q_f32(tile[rr + 3] + cc,
+                                  vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                    }
+                    for (int64_t rr = rlen4; rr < rlen; ++rr) {
+                        tile[rr][cc + 0] = s0[rr];
+                        tile[rr][cc + 1] = s1[rr];
+                        tile[rr][cc + 2] = s2[rr];
+                        tile[rr][cc + 3] = s3[rr];
+                    }
                 }
-                for (int64_t c = ce4; c < ce; ++c) {
-                    dst[(r + 0) * dst_ld + c] = src[c * src_ld + r + 0];
-                    dst[(r + 1) * dst_ld + c] = src[c * src_ld + r + 1];
-                    dst[(r + 2) * dst_ld + c] = src[c * src_ld + r + 2];
-                    dst[(r + 3) * dst_ld + c] = src[c * src_ld + r + 3];
+                for (int64_t cc = clen4; cc < clen; ++cc) {
+                    const float * sc = src + (cb + cc) * src_ld + rb;
+                    for (int64_t rr = 0; rr < rlen; ++rr) {
+                        tile[rr][cc] = sc[rr];
+                    }
                 }
-            }
-            for (int64_t r = re4; r < re; ++r) {
-                for (int64_t c = cb; c < ce; ++c) {
-                    dst[r * dst_ld + c] = src[c * src_ld + r];
+                for (int64_t rr = 0; rr < rlen; ++rr) {
+                    std::memcpy(dst + (rb + rr) * dst_ld + cb, tile[rr], static_cast<size_t>(clen) * sizeof(float));
                 }
             }
         }
@@ -4230,8 +4459,8 @@ static ggml_status ggml_backend_freerknpu_compute_gdn(
     auto run_worker = [&](int tid, int n_w) {
         const int64_t u0 = total_units * tid / n_w;
         const int64_t u1 = total_units * (tid + 1) / n_w;
-        constexpr int64_t MAX_CHUNK = 64;
-        const int64_t chunk_sz = (n_tokens >= 64) ? 64 : 32;
+        constexpr int64_t MAX_CHUNK = 32;
+        const int64_t chunk_sz = 32;
         std::vector<float> decay_v, beta_v, q_loc, k_loc, v_loc;
         std::vector<float> S_t_all, KQ_c, V_c, K_t, K_t_dec, U_buf, PO_buf;
         alignas(16) float G_KK_raw[MAX_CHUNK * MAX_CHUNK];
@@ -5126,6 +5355,131 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 rec_op("RMS_MUL", t0);
                 i += 1;
                 continue;
+            }
+        }
+        // Fuse CONCAT(conv_state[3,C], transpose(qkv[C,n_t])) + state CPY + SSM_CONV + optional SILU in token-major order.
+        if (op->op == GGML_OP_CONCAT && ggml_get_op_params_i32(op, 0) == 0 &&
+            op->type == GGML_TYPE_F32 && op->ne[3] == 1 &&
+            op->src[0] && op->src[1] && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+            op->src[0]->ne[0] == 3 && ggml_is_contiguous(op->src[0]) &&
+            op->src[1]->nb[1] == sizeof(float) && (op->src[1]->nb[0] % sizeof(float)) == 0) {
+            const int64_t C = op->ne[1], n_t = op->src[1]->ne[0], n_s = op->ne[2];
+            ggml_tensor * op_cpy = nullptr;
+            ggml_tensor * op_conv = nullptr;
+            ggml_tensor * inter[16];
+            int n_inter = 0;
+            int idx_conv = -1;
+            bool ok = true;
+            for (int j = i + 1; j < graph->n_nodes && j <= i + 24; ++j) {
+                ggml_tensor * nd = graph->nodes[j];
+                if (is_view_or_empty(nd)) {
+                    continue;
+                }
+                if (!op_cpy && nd->op == GGML_OP_CPY && nd->type == GGML_TYPE_F32 &&
+                    nd->src[0] && nd->src[0]->view_src == op && nd->src[0]->type == GGML_TYPE_F32 &&
+                    nd->src[0]->ne[0] == 3 && nd->src[0]->ne[1] == C && nd->src[0]->ne[2] == n_s &&
+                    nd->src[0]->data == static_cast<const char *>(op->data) + size_t(n_t) * sizeof(float) &&
+                    nd->nb[0] == sizeof(float) && nd->ne[0] == 3 * C && nd->ne[1] == n_s && nd->ne[2] == 1 &&
+                    !ranges_overlap(nd->data, ggml_nbytes(nd), op->src[1]->data, ggml_nbytes(op->src[1]))) {
+                    op_cpy = nd;
+                    continue;
+                }
+                if (nd->op == GGML_OP_SSM_CONV && nd->src[0] == op &&
+                    nd->src[1] && nd->src[1]->type == GGML_TYPE_F32 &&
+                    nd->src[1]->ne[0] == 4 && nd->src[1]->ne[1] == C &&
+                    ggml_is_contiguous(nd->src[1]) &&
+                    nd->type == GGML_TYPE_F32 && nd->nb[0] == sizeof(float) &&
+                    nd->ne[0] == C && nd->ne[1] == n_t && nd->ne[2] == n_s) {
+                    op_conv = nd;
+                    idx_conv = j;
+                    break;
+                }
+                // Intervening ops run after fused conv, so they may reuse op->src[0]/src[1] buffers
+                // as long as they do not read op or conflict with op_cpy/op_dst.
+                bool deps = false;
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (nd->src[s] && (nd->src[s] == op || nd->src[s]->view_src == op ||
+                                       (op_cpy && (nd->src[s] == op_cpy ||
+                                                   ranges_overlap(nd->src[s]->data, ggml_nbytes(nd->src[s]),
+                                                                  op_cpy->data, ggml_nbytes(op_cpy)))))) {
+                        deps = true;
+                    }
+                }
+                if (deps || n_inter >= 16 ||
+                    (op_cpy && ranges_overlap(nd->data, ggml_nbytes(nd), op_cpy->data, ggml_nbytes(op_cpy)))) {
+                    ok = false;
+                    break;
+                }
+                inter[n_inter++] = nd;
+            }
+            bool cat_unused_after = !tensor_used_after(graph, idx_conv, op) &&
+                                    (!op_cpy || !tensor_used_after(graph, idx_conv, op_cpy->src[0]));
+            for (int k = idx_conv + 1; k < graph->n_nodes && cat_unused_after; ++k) {
+                const ggml_tensor * nd = graph->nodes[k];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (nd->src[s] && nd->src[s]->view_src == op) {
+                        cat_unused_after = false;
+                        break;
+                    }
+                }
+            }
+            if (ok && op_conv && cat_unused_after) {
+                ggml_tensor * op_dst = op_conv;
+                bool apply_silu = false;
+                int skip_to = idx_conv;
+                if (idx_conv + 1 < graph->n_nodes) {
+                    ggml_tensor * nxt = graph->nodes[idx_conv + 1];
+                    if (nxt->op == GGML_OP_UNARY && ggml_get_unary_op(nxt) == GGML_UNARY_OP_SILU &&
+                        (nxt->flags & GGML_TENSOR_FLAG_COMPUTE) && nxt->src[0] == op_conv &&
+                        nxt->type == GGML_TYPE_F32 && nxt->nb[0] == sizeof(float) &&
+                        ggml_are_same_shape(op_conv, nxt) && !tensor_used_after(graph, idx_conv + 1, op_conv)) {
+                        op_dst = nxt;
+                        apply_silu = true;
+                        skip_to = idx_conv + 1;
+                    }
+                }
+                const bool x_dst_ok =
+                    !ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op->src[1]->data, ggml_nbytes(op->src[1])) ||
+                    (op_dst->data == op->src[1]->data &&
+                     (n_t == 1 || op_dst->nb[1] == op->src[1]->nb[0]) &&
+                     (n_s == 1 || op_dst->nb[2] == op->src[1]->nb[2]));
+                if (!ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op->src[0]->data, ggml_nbytes(op->src[0])) &&
+                    x_dst_ok &&
+                    (!op_cpy || !ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op_cpy->data, ggml_nbytes(op_cpy)))) {
+                    bool inter_ok = true;
+                    for (int k = 0; k < n_inter && inter_ok; ++k) {
+                        if (ranges_overlap(inter[k]->data, ggml_nbytes(inter[k]), op_dst->data, ggml_nbytes(op_dst))) {
+                            inter_ok = false;
+                            break;
+                        }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (inter[k]->src[s] &&
+                                ranges_overlap(inter[k]->src[s]->data, ggml_nbytes(inter[k]->src[s]),
+                                               op_dst->data, ggml_nbytes(op_dst))) {
+                                inter_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (inter_ok) {
+                        const ggml_status status = ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
+                            op->src[0], op->src[1], op_cpy, op_conv->src[1], op_dst, apply_silu);
+                        if (status != GGML_STATUS_SUCCESS) {
+                            return status;
+                        }
+                        rec_op(apply_silu ? "CAT_SSM_SILU" : "CAT_SSM", t0);
+                        for (int k = 0; k < n_inter; ++k) {
+                            auto ti0 = prof_on ? clk::now() : clk::time_point{};
+                            const ggml_status st = ggml_backend_freerknpu_exec_single(ctx, inter[k]);
+                            if (st != GGML_STATUS_SUCCESS) {
+                                return st;
+                            }
+                            rec_op(ggml_op_name(inter[k]->op), ti0);
+                        }
+                        i = skip_to;
+                        continue;
+                    }
+                }
             }
         }
         // Fuse SSM_CONV + UNARY(SILU) into a single pass.
