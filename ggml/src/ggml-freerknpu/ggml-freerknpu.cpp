@@ -617,7 +617,7 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
 
 static bool use_inline_tiny_gemv(const ggml_tensor * w, const ggml_tensor * a) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    if (!is_i8_weight_type(w->type) || a->ne[1] != 1 || w->ne[1] * w->ne[0] * a->ne[2] >= 262144) {
+    if (!is_i8_weight_type(w->type) || a->ne[1] != 1 || w->ne[1] * w->ne[0] * a->ne[2] > 524288) {
         return false;
     }
     const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
@@ -636,8 +636,18 @@ static void compute_inline_gemv_slice(
     const int nw = (size_t(n) * k >= 65536) ? std::min<int>(4, static_cast<int>(n)) : 1;
     if (w_type == GGML_TYPE_Q8_0) {
         const uint32_t nb = k / 32u;
-        std::vector<int8_t> qa(k);
-        std::vector<float> sa(nb);
+        alignas(16) int8_t qa_stack[4096];
+        float sa_stack[128];
+        std::vector<int8_t> qa_heap;
+        std::vector<float> sa_heap;
+        int8_t * qa = qa_stack;
+        float * sa = sa_stack;
+        if (k > 4096u) {
+            qa_heap.resize(k);
+            sa_heap.resize(nb);
+            qa = qa_heap.data();
+            sa = sa_heap.data();
+        }
         for (uint32_t b = 0; b < nb; ++b) {
             const float * xp = act + size_t(b) * 32u;
             float32x4_t vm0 = vdupq_n_f32(0.0f), vm1 = vdupq_n_f32(0.0f);
@@ -650,7 +660,7 @@ static void compute_inline_gemv_slice(
             const float inv = d > 0.0f ? 1.0f / d : 0.0f;
             sa[b] = d;
             const float32x4_t vinv = vdupq_n_f32(inv);
-            int8_t * qd = qa.data() + size_t(b) * 32u;
+            int8_t * qd = qa + size_t(b) * 32u;
             for (uint32_t j = 0; j < 32; j += 16) {
                 int16x8_t lo = vqmovn_high_s32(
                     vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xp + j), vinv))),
@@ -672,7 +682,7 @@ static void compute_inline_gemv_slice(
                 ggml_fp16_t dh;
                 std::memcpy(&dh, blk, sizeof(dh));
                 const int8_t * wq = reinterpret_cast<const int8_t *>(blk + 2);
-                const int8_t * aq = qa.data() + size_t(b) * 32u;
+                const int8_t * aq = qa + size_t(b) * 32u;
 #if defined(__ARM_FEATURE_DOTPROD)
                 int32x4_t acc = vdupq_n_s32(0);
                 acc = vdotq_s32(acc, vld1q_s8(wq),      vld1q_s8(aq));
@@ -962,6 +972,7 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat_group(
 
 static bool can_batch_i8_mul_mat(const ggml_tensor * op, bool allow_tiny = false) {
     if (!freerknpu_supports_mul_mat(op) || !is_i8_weight_type(op->src[0]->type) ||
+        op->src[0]->ne[1] <= 64 ||
         (!allow_tiny && use_inline_tiny_gemv(op->src[0], op->src[1])) ||
         !ggml_is_matrix(op->src[0]) || !ggml_is_matrix(op->src[1]) || !ggml_is_matrix(op)) {
         return false;
@@ -1942,25 +1953,76 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                 }
                 float * sc_loc = sc_all + size_t(jj0) * n_h;
                 const char * k_base = static_cast<const char *>(k->data);
-                for (int jj = 0; jj < j_cnt; ++jj) {
+                for (int jj = 0; jj < j_cnt; ) {
                     const int j = j_lo + jj0 + jj;
-                    if (jj + 2 < j_cnt) {
-                        __builtin_prefetch(k_base + size_t(j + 2) * nbk1, 0, 0);
+                    if (jj + 4 < j_cnt) {
+                        const char * k_pf = k_base + size_t(j + 4) * nbk1;
+                        for (int ik = 0; ik < n_kv_k; ++ik) {
+                            __builtin_prefetch(k_pf + size_t(ik) * k_h_stride * sizeof(uint16_t), 0, 0);
+                        }
+                    }
+                    if (jj + 1 < j_cnt && (!mu || (mu[j] != 0xfc00u && mu[j + 1] != 0xfc00u))) {
+                        float * sc_row0 = sc_loc + size_t(jj) * n_h;
+                        float * sc_row1 = sc_loc + size_t(jj + 1) * n_h;
+                        const float mv0 = mp ? static_cast<float>(mp[j]) : 0.0f;
+                        const float mv1 = mp ? static_cast<float>(mp[j + 1]) : 0.0f;
+                        const float16_t * k_row0 = reinterpret_cast<const float16_t *>(k_base + size_t(j) * nbk1);
+                        const float16_t * k_row1 = reinterpret_cast<const float16_t *>(k_base + size_t(j + 1) * nbk1);
+                        for (int ik = 0; ik < n_kv_k; ++ik) {
+                            const float16_t * kj0 = k_row0 + size_t(ik) * k_h_stride;
+                            const float16_t * kj1 = k_row1 + size_t(ik) * k_h_stride;
+                            for (int u0 = 0; u0 < rk2; u0 += 4) {
+                                const int nu = std::min(4, rk2 - u0);
+                                const int h0 = ik * rk2 + u0;
+                                float16x8_t a0[4], a1[4], b0[4], b1[4];
+                                for (int u = 0; u < nu; ++u) {
+                                    a0[u] = vdupq_n_f16(0); a1[u] = vdupq_n_f16(0);
+                                    b0[u] = vdupq_n_f16(0); b1[u] = vdupq_n_f16(0);
+                                }
+                                for (int d = 0; d < dk; d += 16) {
+                                    const float16x8_t kv00 = vld1q_f16(kj0 + d), kv01 = vld1q_f16(kj0 + d + 8);
+                                    const float16x8_t kv10 = vld1q_f16(kj1 + d), kv11 = vld1q_f16(kj1 + d + 8);
+                                    for (int u = 0; u < nu; ++u) {
+                                        const float16_t * qhu = qh + size_t(h0 + u) * dk + d;
+                                        const float16x8_t qv0 = vld1q_f16(qhu), qv1 = vld1q_f16(qhu + 8);
+                                        a0[u] = vfmaq_f16(a0[u], qv0, kv00);
+                                        a1[u] = vfmaq_f16(a1[u], qv1, kv01);
+                                        b0[u] = vfmaq_f16(b0[u], qv0, kv10);
+                                        b1[u] = vfmaq_f16(b1[u], qv1, kv11);
+                                    }
+                                }
+                                for (int u = 0; u < nu; ++u) {
+                                    float d0 = hsum_f16x8(vaddq_f16(a0[u], a1[u]));
+                                    float d1 = hsum_f16x8(vaddq_f16(b0[u], b1[u]));
+                                    if (logit_softcap != 0.0f) {
+                                        d0 = logit_softcap * std::tanh(d0);
+                                        d1 = logit_softcap * std::tanh(d1);
+                                    }
+                                    const float vq0 = d0 + mv0, vq1 = d1 + mv1;
+                                    sc_row0[h0 + u] = vq0;
+                                    sc_row1[h0 + u] = vq1;
+                                    const float m01 = vq0 > vq1 ? vq0 : vq1;
+                                    if (m01 > mx_t[tid][h0 + u]) {
+                                        mx_t[tid][h0 + u] = m01;
+                                    }
+                                }
+                            }
+                        }
+                        jj += 2;
+                        continue;
                     }
                     float * sc_row = sc_loc + size_t(jj) * n_h;
                     if (mu && mu[j] == 0xfc00u) {
                         for (int h = 0; h < n_h; ++h) {
                             sc_row[h] = -INFINITY;
                         }
+                        ++jj;
                         continue;
                     }
                     const float mv = mp ? static_cast<float>(mp[j]) : 0.0f;
                     const float16_t * k_row = reinterpret_cast<const float16_t *>(k_base + size_t(j) * nbk1);
                     for (int ik = 0; ik < n_kv_k; ++ik) {
                         const float16_t * kj = k_row + size_t(ik) * k_h_stride;
-                        if (ik + 2 < n_kv_k) {
-                            __builtin_prefetch(k_row + size_t(ik + 2) * k_h_stride, 0, 0);
-                        }
                         for (int u0 = 0; u0 < rk2; u0 += 8) {
                             const int nu = std::min(8, rk2 - u0);
                             const int h0 = ik * rk2 + u0;
@@ -1990,6 +2052,7 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                             }
                         }
                     }
+                    ++jj;
                 }
                 const float32x4_t vcut = vdupq_n_f32(-88.0f), vzero = vdupq_n_f32(0.0f);
                 float inv_l[64] = {};
@@ -2031,84 +2094,126 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                 }
                 std::memset(acc_h, 0, acc_n * sizeof(float16_t));
                 const char * v_base = static_cast<const char *>(v->data);
-                for (int jj = 0; jj < j_cnt; ++jj) {
-                    const int j = j_lo + jj0 + jj;
-                    if (mu && mu[j] == 0xfc00u) {
+                for (int jb = 0; jb < j_cnt; jb += 4) {
+                    const float * sc_blk[4];
+                    const float16_t * vr_blk[4];
+                    int nb_tok = 0;
+                    const int j_lim = std::min(j_cnt, jb + 4);
+                    for (int jj = jb; jj < j_lim; ++jj) {
+                        const int j = j_lo + jj0 + jj;
+                        if (mu && mu[j] == 0xfc00u) {
+                            continue;
+                        }
+                        sc_blk[nb_tok] = sc_loc + size_t(jj) * n_h;
+                        vr_blk[nb_tok] = reinterpret_cast<const float16_t *>(v_base + size_t(j) * nbv1);
+                        ++nb_tok;
+                    }
+                    if (nb_tok == 0) {
                         continue;
                     }
-                    if (jj + 2 < j_cnt && (!mu || mu[j + 2] != 0xfc00u)) {
-                        __builtin_prefetch(v_base + size_t(j + 2) * nbv1, 0, 0);
+                    if (jb + 4 < j_cnt) {
+                        const int j_pf0 = j_lo + jj0 + jb + 4;
+                        if (!mu || mu[j_pf0] != 0xfc00u) {
+                            const char * v_pf = v_base + size_t(j_pf0) * nbv1;
+                            for (int iv = 0; iv < n_kv_v; ++iv) {
+                                __builtin_prefetch(v_pf + size_t(iv) * v_h_stride * sizeof(uint16_t), 0, 0);
+                            }
+                        }
                     }
-                    const float * sc_row = sc_loc + size_t(jj) * n_h;
-                    const float16_t * v_row = reinterpret_cast<const float16_t *>(v_base + size_t(j) * nbv1);
                     for (int iv = 0; iv < n_kv_v; ++iv) {
-                        const float16_t * vj = v_row + size_t(iv) * v_h_stride;
                         const int h0 = iv * rv2;
                         if (rv2 == 1) {
-                            const float16_t p = static_cast<float16_t>(sc_row[h0] * inv_l[h0]);
-                            if (p == static_cast<float16_t>(0.0f)) {
+                            const float16_t * vp[4];
+                            float16_t pv[4];
+                            int nz = 0;
+                            for (int b = 0; b < nb_tok; ++b) {
+                                const float16_t p = static_cast<float16_t>(sc_blk[b][h0] * inv_l[h0]);
+                                if (p != static_cast<float16_t>(0.0f)) {
+                                    vp[nz] = vr_blk[b] + size_t(iv) * v_h_stride;
+                                    pv[nz] = p;
+                                    ++nz;
+                                }
+                            }
+                            if (nz == 0) {
                                 continue;
                             }
                             float16_t * ah = acc_h + size_t(h0) * dv;
                             for (int d0 = 0; d0 < dv; d0 += 16) {
-                                vst1q_f16(ah + d0, vfmaq_n_f16(vld1q_f16(ah + d0), vld1q_f16(vj + d0), p));
-                                vst1q_f16(ah + d0 + 8, vfmaq_n_f16(vld1q_f16(ah + d0 + 8), vld1q_f16(vj + d0 + 8), p));
+                                float16x8_t a0 = vld1q_f16(ah + d0), a1 = vld1q_f16(ah + d0 + 8);
+                                for (int k = 0; k < nz; ++k) {
+                                    a0 = vfmaq_n_f16(a0, vld1q_f16(vp[k] + d0), pv[k]);
+                                    a1 = vfmaq_n_f16(a1, vld1q_f16(vp[k] + d0 + 8), pv[k]);
+                                }
+                                vst1q_f16(ah + d0, a0);
+                                vst1q_f16(ah + d0 + 8, a1);
                             }
                         } else if (rv2 == 2) {
-                            const float16_t p0 = static_cast<float16_t>(sc_row[h0 + 0] * inv_l[h0 + 0]);
-                            const float16_t p1 = static_cast<float16_t>(sc_row[h0 + 1] * inv_l[h0 + 1]);
-                            const bool nz0 = (p0 != static_cast<float16_t>(0.0f));
-                            const bool nz1 = (p1 != static_cast<float16_t>(0.0f));
-                            if (!nz0 && !nz1) {
+                            const float16_t * vp[4];
+                            float16_t p0v[4], p1v[4];
+                            int nz = 0;
+                            for (int b = 0; b < nb_tok; ++b) {
+                                const float16_t p0 = static_cast<float16_t>(sc_blk[b][h0 + 0] * inv_l[h0 + 0]);
+                                const float16_t p1 = static_cast<float16_t>(sc_blk[b][h0 + 1] * inv_l[h0 + 1]);
+                                if (p0 != static_cast<float16_t>(0.0f) || p1 != static_cast<float16_t>(0.0f)) {
+                                    vp[nz] = vr_blk[b] + size_t(iv) * v_h_stride;
+                                    p0v[nz] = p0;
+                                    p1v[nz] = p1;
+                                    ++nz;
+                                }
+                            }
+                            if (nz == 0) {
                                 continue;
                             }
-                            if (nz0 && nz1) {
-                                float16_t * ah0 = acc_h + size_t(h0 + 0) * dv;
-                                float16_t * ah1 = acc_h + size_t(h0 + 1) * dv;
-                                for (int d0 = 0; d0 < dv; d0 += 16) {
-                                    const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
-                                    vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vv0, p0));
-                                    vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vv1, p0));
-                                    vst1q_f16(ah1 + d0, vfmaq_n_f16(vld1q_f16(ah1 + d0), vv0, p1));
-                                    vst1q_f16(ah1 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah1 + d0 + 8), vv1, p1));
+                            float16_t * ah0 = acc_h + size_t(h0 + 0) * dv;
+                            float16_t * ah1 = acc_h + size_t(h0 + 1) * dv;
+                            for (int d0 = 0; d0 < dv; d0 += 16) {
+                                float16x8_t a00 = vld1q_f16(ah0 + d0), a01 = vld1q_f16(ah0 + d0 + 8);
+                                float16x8_t a10 = vld1q_f16(ah1 + d0), a11 = vld1q_f16(ah1 + d0 + 8);
+                                for (int k = 0; k < nz; ++k) {
+                                    const float16x8_t vv0 = vld1q_f16(vp[k] + d0), vv1 = vld1q_f16(vp[k] + d0 + 8);
+                                    a00 = vfmaq_n_f16(a00, vv0, p0v[k]);
+                                    a01 = vfmaq_n_f16(a01, vv1, p0v[k]);
+                                    a10 = vfmaq_n_f16(a10, vv0, p1v[k]);
+                                    a11 = vfmaq_n_f16(a11, vv1, p1v[k]);
                                 }
-                            } else {
-                                const float16_t p = nz0 ? p0 : p1;
-                                float16_t * ah = acc_h + size_t(h0 + (nz0 ? 0 : 1)) * dv;
-                                for (int d0 = 0; d0 < dv; d0 += 16) {
-                                    vst1q_f16(ah + d0, vfmaq_n_f16(vld1q_f16(ah + d0), vld1q_f16(vj + d0), p));
-                                    vst1q_f16(ah + d0 + 8, vfmaq_n_f16(vld1q_f16(ah + d0 + 8), vld1q_f16(vj + d0 + 8), p));
-                                }
+                                vst1q_f16(ah0 + d0, a00);
+                                vst1q_f16(ah0 + d0 + 8, a01);
+                                vst1q_f16(ah1 + d0, a10);
+                                vst1q_f16(ah1 + d0 + 8, a11);
                             }
                         } else {
-                            float16_t p_loc[16];
-                            int u_nz[16];
-                            int n_nz = 0;
-                            for (int u = 0; u < rv2; ++u) {
-                                const float16_t p = static_cast<float16_t>(sc_row[h0 + u] * inv_l[h0 + u]);
-                                if (p != static_cast<float16_t>(0.0f)) {
-                                    p_loc[n_nz] = p;
-                                    u_nz[n_nz] = u;
-                                    ++n_nz;
+                            for (int b = 0; b < nb_tok; ++b) {
+                                const float * sc_row = sc_blk[b];
+                                const float16_t * vj = vr_blk[b] + size_t(iv) * v_h_stride;
+                                float16_t p_loc[16];
+                                int u_nz[16];
+                                int n_nz = 0;
+                                for (int u = 0; u < rv2; ++u) {
+                                    const float16_t p = static_cast<float16_t>(sc_row[h0 + u] * inv_l[h0 + u]);
+                                    if (p != static_cast<float16_t>(0.0f)) {
+                                        p_loc[n_nz] = p;
+                                        u_nz[n_nz] = u;
+                                        ++n_nz;
+                                    }
                                 }
-                            }
-                            if (n_nz == 0) {
-                                continue;
-                            }
-                            if (n_nz == 1) {
-                                const float16_t p0 = p_loc[0];
-                                float16_t * ah0 = acc_h + size_t(h0 + u_nz[0]) * dv;
-                                for (int d0 = 0; d0 < dv; d0 += 16) {
-                                    vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vld1q_f16(vj + d0), p0));
-                                    vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vld1q_f16(vj + d0 + 8), p0));
+                                if (n_nz == 0) {
+                                    continue;
                                 }
-                            } else {
-                                for (int d0 = 0; d0 < dv; d0 += 16) {
-                                    const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
-                                    for (int k_nz = 0; k_nz < n_nz; ++k_nz) {
-                                        float16_t * ah = acc_h + size_t(h0 + u_nz[k_nz]) * dv + d0;
-                                        vst1q_f16(ah, vfmaq_n_f16(vld1q_f16(ah), vv0, p_loc[k_nz]));
-                                        vst1q_f16(ah + 8, vfmaq_n_f16(vld1q_f16(ah + 8), vv1, p_loc[k_nz]));
+                                if (n_nz == 1) {
+                                    const float16_t p0 = p_loc[0];
+                                    float16_t * ah0 = acc_h + size_t(h0 + u_nz[0]) * dv;
+                                    for (int d0 = 0; d0 < dv; d0 += 16) {
+                                        vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vld1q_f16(vj + d0), p0));
+                                        vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vld1q_f16(vj + d0 + 8), p0));
+                                    }
+                                } else {
+                                    for (int d0 = 0; d0 < dv; d0 += 16) {
+                                        const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
+                                        for (int k_nz = 0; k_nz < n_nz; ++k_nz) {
+                                            float16_t * ah = acc_h + size_t(h0 + u_nz[k_nz]) * dv + d0;
+                                            vst1q_f16(ah, vfmaq_n_f16(vld1q_f16(ah), vv0, p_loc[k_nz]));
+                                            vst1q_f16(ah + 8, vfmaq_n_f16(vld1q_f16(ah + 8), vv1, p_loc[k_nz]));
+                                        }
                                     }
                                 }
                             }
@@ -2795,13 +2900,17 @@ static bool freerknpu_supports_rms_norm(const ggml_tensor * op) {
 }
 
 static ggml_status ggml_backend_freerknpu_compute_rms_norm(
-        const ggml_tensor * op, const ggml_tensor * mul_w, ggml_tensor * dst) {
+        const ggml_tensor * op, const ggml_tensor * mul_w, ggml_tensor * dst,
+        const ggml_tensor * gate_silu = nullptr) {
     const ggml_tensor * src = op->src[0];
     float eps = 0.0f;
     std::memcpy(&eps, op->op_params, sizeof(float));
     const int64_t ne0 = src->ne[0], ne1 = src->ne[1], ne2 = src->ne[2], ne3 = src->ne[3];
     const size_t nb01 = src->nb[1], nb02 = src->nb[2], nb03 = src->nb[3];
     const size_t nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+    const size_t gnb1 = gate_silu ? gate_silu->nb[1] : 0;
+    const size_t gnb2 = gate_silu ? gate_silu->nb[2] : 0;
+    const size_t gnb3 = gate_silu ? gate_silu->nb[3] : 0;
     const float * w = mul_w ? static_cast<const float *>(mul_w->data) : nullptr;
     const int64_t n_rows = ne1 * ne2 * ne3;
     const int nw = (n_rows * ne0 >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
@@ -2831,7 +2940,33 @@ static ggml_status ggml_backend_freerknpu_compute_rms_norm(
             const float scale = 1.0f / std::sqrt(sum / static_cast<float>(ne0) + eps);
             const float32x4_t vsc = vdupq_n_f32(scale);
             i = 0;
-            if (w) {
+            if (gate_silu) {
+                const float * g = reinterpret_cast<const float *>(
+                    static_cast<const char *>(gate_silu->data) + i1 * gnb1 + i2 * gnb2 + i3 * gnb3);
+                if (w) {
+                    for (; i + 8 <= ne0; i += 8) {
+                        float32x4_t n0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vsc), vld1q_f32(w + i));
+                        float32x4_t n1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vsc), vld1q_f32(w + i + 4));
+                        vst1q_f32(y + i,     vmulq_f32(n0, silu_f32x4(vld1q_f32(g + i))));
+                        vst1q_f32(y + i + 4, vmulq_f32(n1, silu_f32x4(vld1q_f32(g + i + 4))));
+                    }
+                    for (; i < ne0; ++i) {
+                        const float gv = g[i];
+                        y[i] = ((x[i] * scale) * w[i]) * (gv / (1.0f + std::exp(-gv)));
+                    }
+                } else {
+                    for (; i + 8 <= ne0; i += 8) {
+                        float32x4_t n0 = vmulq_f32(vld1q_f32(x + i),     vsc);
+                        float32x4_t n1 = vmulq_f32(vld1q_f32(x + i + 4), vsc);
+                        vst1q_f32(y + i,     vmulq_f32(n0, silu_f32x4(vld1q_f32(g + i))));
+                        vst1q_f32(y + i + 4, vmulq_f32(n1, silu_f32x4(vld1q_f32(g + i + 4))));
+                    }
+                    for (; i < ne0; ++i) {
+                        const float gv = g[i];
+                        y[i] = (x[i] * scale) * (gv / (1.0f + std::exp(-gv)));
+                    }
+                }
+            } else if (w) {
                 for (; i + 8 <= ne0; i += 8) {
                     vst1q_f32(y + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vsc), vld1q_f32(w + i)));
                     vst1q_f32(y + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vsc), vld1q_f32(w + i + 4)));
@@ -3415,18 +3550,57 @@ static ggml_status ggml_backend_freerknpu_compute_ssm_conv(ggml_tensor * op, ggm
 
 // Single-pass token-major CONCAT(state[3,C,n_s], x_T[n_t,C,n_s]) + state CPY + 4-tap SSM_CONV + optional SILU.
 static ggml_status ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
-        const ggml_tensor * st_in_t, const ggml_tensor * x_tr_t, ggml_tensor * st_out_t,
+        freerknpu_ctx * ctx, const ggml_tensor * st_in_t, const ggml_tensor * x_tr_t, ggml_tensor * st_out_t,
         const ggml_tensor * conv_w, ggml_tensor * dst, bool apply_silu) {
     const int64_t C = x_tr_t->ne[1], n_t = x_tr_t->ne[0], n_s = x_tr_t->ne[2];
     const size_t x_tok_stride = x_tr_t->nb[0];
     const size_t d_tok_stride = dst->nb[1];
     const float * w_base = static_cast<const float *>(conv_w->data);
 
-    if (n_t == 1) {
-        const int nw = (n_s * C >= 32768) ? std::min<int>(4, static_cast<int>(C / 4)) : 1;
+    std::vector<float> st_copy;
+    const char * st_in_base = static_cast<const char *>(st_in_t->data);
+    size_t st_in_nb2 = st_in_t->nb[2];
+    if (ranges_overlap(dst->data, ggml_nbytes(dst), st_in_t->data, ggml_nbytes(st_in_t))) {
+        st_copy.resize(size_t(3) * C * n_s);
         for (int64_t i3 = 0; i3 < n_s; ++i3) {
-            const float * st_in = reinterpret_cast<const float *>(static_cast<const char *>(st_in_t->data) + i3 * st_in_t->nb[2]);
-            const float * x_in = reinterpret_cast<const float *>(static_cast<const char *>(x_tr_t->data) + i3 * x_tr_t->nb[2]);
+            std::memcpy(st_copy.data() + size_t(i3) * 3 * C,
+                        static_cast<const char *>(st_in_t->data) + i3 * st_in_t->nb[2],
+                        size_t(3) * C * sizeof(float));
+        }
+        st_in_base = reinterpret_cast<const char *>(st_copy.data());
+        st_in_nb2 = size_t(3) * C * sizeof(float);
+    }
+
+    const char * x_base = static_cast<const char *>(x_tr_t->data);
+    size_t x_nb0 = x_tok_stride;
+    size_t x_nb2 = x_tr_t->nb[2];
+    const bool x_exact_inplace =
+        dst->data == x_tr_t->data &&
+        (n_t == 1 || d_tok_stride == x_tok_stride) &&
+        (n_s == 1 || dst->nb[2] == x_tr_t->nb[2]);
+    if (!x_exact_inplace && ranges_overlap(dst->data, ggml_nbytes(dst), x_tr_t->data, ggml_nbytes(x_tr_t))) {
+        ctx->ffn_in_buf.resize(size_t(n_s) * n_t * C);
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            const char * xs = static_cast<const char *>(x_tr_t->data) + i3 * x_tr_t->nb[2];
+            float * xd = ctx->ffn_in_buf.data() + size_t(i3) * n_t * C;
+            if (x_tok_stride == size_t(C) * sizeof(float)) {
+                std::memcpy(xd, xs, size_t(n_t) * C * sizeof(float));
+            } else {
+                for (int64_t t = 0; t < n_t; ++t) {
+                    std::memcpy(xd + size_t(t) * C, xs + t * x_tok_stride, size_t(C) * sizeof(float));
+                }
+            }
+        }
+        x_base = reinterpret_cast<const char *>(ctx->ffn_in_buf.data());
+        x_nb0 = size_t(C) * sizeof(float);
+        x_nb2 = size_t(n_t) * C * sizeof(float);
+    }
+
+    if (n_t == 1) {
+        const int nw = (n_s * C >= 4096) ? std::min<int>(4, static_cast<int>(C / 4)) : 1;
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            const float * st_in = reinterpret_cast<const float *>(st_in_base + i3 * st_in_nb2);
+            const float * x_in = reinterpret_cast<const float *>(x_base + i3 * x_nb2);
             float * out = reinterpret_cast<float *>(static_cast<char *>(dst->data) + i3 * dst->nb[2]);
             float * st_out = st_out_t ? reinterpret_cast<float *>(static_cast<char *>(st_out_t->data) + i3 * st_out_t->nb[1]) : nullptr;
 #ifdef GGML_USE_OPENMP
@@ -3475,8 +3649,8 @@ static ggml_status ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
     const int64_t n_cb = (C + CB - 1) / CB;
     const int nw = (n_s * n_t * C >= 32768) ? std::min<int>(4, static_cast<int>(n_cb)) : 1;
     for (int64_t i3 = 0; i3 < n_s; ++i3) {
-        const float * st_in = reinterpret_cast<const float *>(static_cast<const char *>(st_in_t->data) + i3 * st_in_t->nb[2]);
-        const char * x_seq = static_cast<const char *>(x_tr_t->data) + i3 * x_tr_t->nb[2];
+        const float * st_in = reinterpret_cast<const float *>(st_in_base + i3 * st_in_nb2);
+        const char * x_seq = x_base + i3 * x_nb2;
         char * d_seq = static_cast<char *>(dst->data) + i3 * dst->nb[2];
         float * st_out = st_out_t ? reinterpret_cast<float *>(static_cast<char *>(st_out_t->data) + i3 * st_out_t->nb[1]) : nullptr;
 #ifdef GGML_USE_OPENMP
@@ -3516,7 +3690,7 @@ static ggml_status ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
                     const float * p1 = ring[(t + 1) & 3];
                     const float * p2 = ring[(t + 2) & 3];
                     float * p3 = ring[(t + 3) & 3];
-                    const float * xin = reinterpret_cast<const float *>(x_seq + t * x_tok_stride) + cb;
+                    const float * xin = reinterpret_cast<const float *>(x_seq + t * x_nb0) + cb;
                     float * od = reinterpret_cast<float *>(d_seq + t * d_tok_stride) + cb;
                     int64_t c = 0;
                     for (; c + 8 <= clen; c += 8) {
@@ -5670,10 +5844,50 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             i = skip_to;
             continue;
         }
-        // Fuse RMS_NORM + 1D MUL(norm_w) into a single pass.
+        // Fuse RMS_NORM + 1D MUL(norm_w) [+ UNARY(SILU, z) + MUL(normed, silu_z)] into a single pass.
         if (op->op == GGML_OP_RMS_NORM && i + 1 < graph->n_nodes) {
             ggml_tensor * op1 = graph->nodes[i + 1];
             if (is_norm_mul_pair(op, op1) && !tensor_used_after(graph, i + 1, op)) {
+                int j_silu = i + 2;
+                while (j_silu < graph->n_nodes && is_view_or_empty(graph->nodes[j_silu])) {
+                    ++j_silu;
+                }
+                int j_mul2 = j_silu + 1;
+                while (j_mul2 < graph->n_nodes && is_view_or_empty(graph->nodes[j_mul2])) {
+                    ++j_mul2;
+                }
+                if (j_mul2 < graph->n_nodes) {
+                    ggml_tensor * op2 = graph->nodes[j_silu];
+                    ggml_tensor * op3 = graph->nodes[j_mul2];
+                    const ggml_tensor * gsrc = op2->src[0];
+                    const bool src_ok =
+                        !ranges_overlap(op3->data, ggml_nbytes(op3), op->src[0]->data, ggml_nbytes(op->src[0])) ||
+                        (op3->data == op->src[0]->data && op3->nb[1] == op->src[0]->nb[1] &&
+                         op3->nb[2] == op->src[0]->nb[2] && op3->nb[3] == op->src[0]->nb[3]);
+                    const bool gate_ok = gsrc &&
+                        (!ranges_overlap(op3->data, ggml_nbytes(op3), gsrc->data, ggml_nbytes(gsrc)) ||
+                         (op3->data == gsrc->data && op3->nb[1] == gsrc->nb[1] &&
+                          op3->nb[2] == gsrc->nb[2] && op3->nb[3] == gsrc->nb[3]));
+                    if (op2->op == GGML_OP_UNARY && ggml_get_unary_op(op2) == GGML_UNARY_OP_SILU &&
+                        gsrc && gsrc->type == GGML_TYPE_F32 && gsrc->nb[0] == sizeof(float) &&
+                        ggml_are_same_shape(op1, gsrc) &&
+                        op3->op == GGML_OP_MUL && freerknpu_supports_bin_f32(op3) &&
+                        ggml_are_same_shape(op1, op3) &&
+                        ((op3->src[0] == op1 && op3->src[1] == op2) || (op3->src[0] == op2 && op3->src[1] == op1)) &&
+                        src_ok && gate_ok &&
+                        !ranges_overlap(op3->data, ggml_nbytes(op3), op1->src[1]->data, ggml_nbytes(op1->src[1])) &&
+                        !tensor_used_after(graph, j_mul2, op1) &&
+                        !tensor_used_after(graph, j_mul2, op2)) {
+                        const ggml_status status = ggml_backend_freerknpu_compute_rms_norm(
+                            op, op1->src[1], op3, gsrc);
+                        if (status != GGML_STATUS_SUCCESS) {
+                            return status;
+                        }
+                        rec_op("RMS_MUL_SILU", t0);
+                        i = j_mul2;
+                        continue;
+                    }
+                }
                 const ggml_status status = ggml_backend_freerknpu_compute_rms_norm(op, op1->src[1], op1);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -5764,14 +5978,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                         skip_to = idx_conv + 1;
                     }
                 }
-                const bool x_dst_ok =
-                    !ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op->src[1]->data, ggml_nbytes(op->src[1])) ||
-                    (op_dst->data == op->src[1]->data &&
-                     (n_t == 1 || op_dst->nb[1] == op->src[1]->nb[0]) &&
-                     (n_s == 1 || op_dst->nb[2] == op->src[1]->nb[2]));
-                if (!ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op->src[0]->data, ggml_nbytes(op->src[0])) &&
-                    x_dst_ok &&
-                    (!op_cpy || !ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op_cpy->data, ggml_nbytes(op_cpy)))) {
+                if (!op_cpy || !ranges_overlap(op_dst->data, ggml_nbytes(op_dst), op_cpy->data, ggml_nbytes(op_cpy))) {
                     bool inter_ok = true;
                     for (int k = 0; k < n_inter && inter_ok; ++k) {
                         if (ranges_overlap(inter[k]->data, ggml_nbytes(inter[k]), op_dst->data, ggml_nbytes(op_dst))) {
@@ -5789,7 +5996,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                     }
                     if (inter_ok) {
                         const ggml_status status = ggml_backend_freerknpu_compute_fused_concat_ssm_conv(
-                            op->src[0], op->src[1], op_cpy, op_conv->src[1], op_dst, apply_silu);
+                            ctx, op->src[0], op->src[1], op_cpy, op_conv->src[1], op_dst, apply_silu);
                         if (status != GGML_STATUS_SUCCESS) {
                             return status;
                         }
