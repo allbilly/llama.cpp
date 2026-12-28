@@ -563,12 +563,6 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
         return false;
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
-    if (is_i8_weight_type(w->type) && m == 1 && n * k * a->ne[2] < 262144) {
-        const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
-        if (!force || std::strcmp(force, "1") != 0) {
-            return false;
-        }
-    }
     if (m < 1 || m > UINT32_MAX || n < 1 || n > UINT32_MAX || k < 1 || k > UINT32_MAX ||
         k % ggml_blck_size(w->type) != 0 ||
         !freerknpu_prefers_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) ||
@@ -586,6 +580,110 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
            a->nb[0] == sizeof(float) && a->nb[1] == size_t(k) * sizeof(float) &&
            op->nb[0] == sizeof(float) && op->nb[1] == size_t(n) * sizeof(float);
 }
+
+static bool use_inline_tiny_gemv(const ggml_tensor * w, const ggml_tensor * a) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!is_i8_weight_type(w->type) || a->ne[1] != 1 || w->ne[1] * w->ne[0] * a->ne[2] >= 262144) {
+        return false;
+    }
+    const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
+    return !force || std::strcmp(force, "1") != 0;
+#else
+    GGML_UNUSED(w);
+    GGML_UNUSED(a);
+    return false;
+#endif
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static void compute_inline_gemv_slice(
+        ggml_type w_type, const uint8_t * w_ptr, size_t w_nb1,
+        const float * act, float * dst, uint32_t n, uint32_t k) {
+    const int nw = (size_t(n) * k >= 65536) ? std::min<int>(4, static_cast<int>(n)) : 1;
+    if (w_type == GGML_TYPE_Q8_0) {
+        const uint32_t nb = k / 32u;
+        std::vector<int8_t> qa(k);
+        std::vector<float> sa(nb);
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float * xp = act + size_t(b) * 32u;
+            float32x4_t vm0 = vdupq_n_f32(0.0f), vm1 = vdupq_n_f32(0.0f);
+            for (uint32_t j = 0; j < 32; j += 8) {
+                vm0 = vmaxq_f32(vm0, vabsq_f32(vld1q_f32(xp + j)));
+                vm1 = vmaxq_f32(vm1, vabsq_f32(vld1q_f32(xp + j + 4)));
+            }
+            const float amax = vmaxvq_f32(vmaxq_f32(vm0, vm1));
+            const float d = amax / 127.0f;
+            const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+            sa[b] = d;
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            int8_t * qd = qa.data() + size_t(b) * 32u;
+            for (uint32_t j = 0; j < 32; j += 16) {
+                int16x8_t lo = vqmovn_high_s32(
+                    vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xp + j), vinv))),
+                    vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xp + j + 4), vinv)));
+                int16x8_t hi = vqmovn_high_s32(
+                    vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xp + j + 8), vinv))),
+                    vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xp + j + 12), vinv)));
+                vst1q_s8(qd + j, vqmovn_high_s16(vqmovn_s16(lo), hi));
+            }
+        }
+#ifdef GGML_USE_OPENMP
+        #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+        for (uint32_t row = 0; row < n; ++row) {
+            const uint8_t * wp = w_ptr + size_t(row) * w_nb1;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t * blk = wp + size_t(b) * 34u;
+                ggml_fp16_t dh;
+                std::memcpy(&dh, blk, sizeof(dh));
+                const int8_t * wq = reinterpret_cast<const int8_t *>(blk + 2);
+                const int8_t * aq = qa.data() + size_t(b) * 32u;
+#if defined(__ARM_FEATURE_DOTPROD)
+                int32x4_t acc = vdupq_n_s32(0);
+                acc = vdotq_s32(acc, vld1q_s8(wq),      vld1q_s8(aq));
+                acc = vdotq_s32(acc, vld1q_s8(wq + 16), vld1q_s8(aq + 16));
+                const int32_t isum = vaddvq_s32(acc);
+#else
+                int16x8_t p0 = vmull_s8(vld1_s8(wq),      vld1_s8(aq));
+                int16x8_t p1 = vmull_s8(vld1_s8(wq + 8),  vld1_s8(aq + 8));
+                int16x8_t p2 = vmull_s8(vld1_s8(wq + 16), vld1_s8(aq + 16));
+                int16x8_t p3 = vmull_s8(vld1_s8(wq + 24), vld1_s8(aq + 24));
+                const int32_t isum = vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1))) +
+                                     vaddvq_s32(vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+#endif
+                sum += static_cast<float>(isum) * (ggml_compute_fp16_to_fp32(dh) * sa[b]);
+            }
+            dst[row] = sum;
+        }
+        return;
+    }
+    // BF16 GEMV
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+    for (uint32_t row = 0; row < n; ++row) {
+        const uint16_t * wp = reinterpret_cast<const uint16_t *>(w_ptr + size_t(row) * w_nb1);
+        float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+        uint32_t j = 0;
+        for (; j + 8 <= k; j += 8) {
+            uint16x8_t wb = vld1q_u16(wp + j);
+            float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(wb), 16));
+            float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(wb), 16));
+            s0 = vfmaq_f32(s0, w0, vld1q_f32(act + j));
+            s1 = vfmaq_f32(s1, w1, vld1q_f32(act + j + 4));
+        }
+        float sum = vaddvq_f32(vaddq_f32(s0, s1));
+        for (; j < k; ++j) {
+            uint32_t bits = static_cast<uint32_t>(wp[j]) << 16;
+            float wf;
+            std::memcpy(&wf, &bits, sizeof(wf));
+            sum += wf * act[j];
+        }
+        dst[row] = sum;
+    }
+}
+#endif
 
 static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, ggml_tensor * op) {
     if (!freerknpu_supports_mul_mat(op)) {
@@ -607,6 +705,19 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat(freerknpu_ctx * ctx, g
         GGML_LOG_ERROR("FreeRKNPU: weight and output buffers overlap\n");
         return GGML_STATUS_FAILED;
     }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (use_inline_tiny_gemv(w, a)) {
+        const int64_t r2 = a->ne[2] / w->ne[2];
+        for (int64_t i2 = 0; i2 < a->ne[2]; ++i2) {
+            const int64_t iw2 = i2 / r2;
+            const auto * wptr = static_cast<const uint8_t *>(w->data) + size_t(iw2) * w->nb[2];
+            const auto * act = reinterpret_cast<const float *>(static_cast<const char *>(a->data) + i2 * a->nb[2]);
+            auto * dst = reinterpret_cast<float *>(static_cast<char *>(op->data) + i2 * op->nb[2]);
+            compute_inline_gemv_slice(w->type, wptr, w->nb[1], act, dst, n, k);
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+#endif
     if (a->ne[2] > 1) {
         const int64_t r2 = a->ne[2] / w->ne[2];
         for (int64_t i2 = 0; i2 < a->ne[2]; ++i2) {
@@ -717,6 +828,7 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat_group(
 
 static bool can_batch_i8_mul_mat(const ggml_tensor * op) {
     if (!freerknpu_supports_mul_mat(op) || !is_i8_weight_type(op->src[0]->type) ||
+        use_inline_tiny_gemv(op->src[0], op->src[1]) ||
         !ggml_is_matrix(op->src[0]) || !ggml_is_matrix(op->src[1]) || !ggml_is_matrix(op)) {
         return false;
     }
@@ -2582,7 +2694,7 @@ static bool freerknpu_supports_bin_f32(const ggml_tensor * op) {
     return (b->ne[0] == a->ne[0] && b->nb[0] == sizeof(float)) || b->ne[0] == 1;
 }
 
-template <bool IsMul>
+template <int BinOp>
 static ggml_status ggml_backend_freerknpu_compute_bin_f32(ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0], * b = dst->src[1];
     const int64_t ne0 = a->ne[0], ne1 = a->ne[1], ne2 = a->ne[2], ne3 = a->ne[3];
@@ -2609,29 +2721,35 @@ static ggml_status ggml_backend_freerknpu_compute_bin_f32(ggml_tensor * dst) {
                 const float bv = pb[0];
                 const float32x4_t vb = vdupq_n_f32(bv);
                 for (; i + 8 <= ne0; i += 8) {
-                    if constexpr (IsMul) {
+                    if constexpr (BinOp == 1) {
                         vst1q_f32(pd + i,     vmulq_f32(vld1q_f32(pa + i),     vb));
                         vst1q_f32(pd + i + 4, vmulq_f32(vld1q_f32(pa + i + 4), vb));
+                    } else if constexpr (BinOp == 2) {
+                        vst1q_f32(pd + i,     vsubq_f32(vld1q_f32(pa + i),     vb));
+                        vst1q_f32(pd + i + 4, vsubq_f32(vld1q_f32(pa + i + 4), vb));
                     } else {
                         vst1q_f32(pd + i,     vaddq_f32(vld1q_f32(pa + i),     vb));
                         vst1q_f32(pd + i + 4, vaddq_f32(vld1q_f32(pa + i + 4), vb));
                     }
                 }
                 for (; i < ne0; ++i) {
-                    pd[i] = IsMul ? (pa[i] * bv) : (pa[i] + bv);
+                    pd[i] = BinOp == 1 ? (pa[i] * bv) : BinOp == 2 ? (pa[i] - bv) : (pa[i] + bv);
                 }
             } else {
                 for (; i + 8 <= ne0; i += 8) {
-                    if constexpr (IsMul) {
+                    if constexpr (BinOp == 1) {
                         vst1q_f32(pd + i,     vmulq_f32(vld1q_f32(pa + i),     vld1q_f32(pb + i)));
                         vst1q_f32(pd + i + 4, vmulq_f32(vld1q_f32(pa + i + 4), vld1q_f32(pb + i + 4)));
+                    } else if constexpr (BinOp == 2) {
+                        vst1q_f32(pd + i,     vsubq_f32(vld1q_f32(pa + i),     vld1q_f32(pb + i)));
+                        vst1q_f32(pd + i + 4, vsubq_f32(vld1q_f32(pa + i + 4), vld1q_f32(pb + i + 4)));
                     } else {
                         vst1q_f32(pd + i,     vaddq_f32(vld1q_f32(pa + i),     vld1q_f32(pb + i)));
                         vst1q_f32(pd + i + 4, vaddq_f32(vld1q_f32(pa + i + 4), vld1q_f32(pb + i + 4)));
                     }
                 }
                 for (; i < ne0; ++i) {
-                    pd[i] = IsMul ? (pa[i] * pb[i]) : (pa[i] + pb[i]);
+                    pd[i] = BinOp == 1 ? (pa[i] * pb[i]) : BinOp == 2 ? (pa[i] - pb[i]) : (pa[i] + pb[i]);
                 }
             }
         }
@@ -2723,7 +2841,8 @@ static bool freerknpu_supports_unary(const ggml_tensor * op) {
     }
     const ggml_unary_op uop = ggml_get_unary_op(op);
     return uop == GGML_UNARY_OP_GELU || uop == GGML_UNARY_OP_SILU ||
-           uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS;
+           uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS ||
+           uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU;
 }
 
 static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
@@ -2767,6 +2886,22 @@ static ggml_status ggml_backend_freerknpu_compute_unary(ggml_tensor * dst) {
                 }
                 for (; i < ne0; ++i) {
                     y[i] = 1.0f / (1.0f + std::exp(-x[i]));
+                }
+            } else if (uop == GGML_UNARY_OP_TANH) {
+                for (; i + 4 <= ne0; i += 4) {
+                    vst1q_f32(y + i, fast_tanh_f32x4(vld1q_f32(x + i)));
+                }
+                for (; i < ne0; ++i) {
+                    y[i] = std::tanh(x[i]);
+                }
+            } else if (uop == GGML_UNARY_OP_RELU) {
+                const float32x4_t vzero = vdupq_n_f32(0.0f);
+                for (; i + 8 <= ne0; i += 8) {
+                    vst1q_f32(y + i,     vmaxq_f32(vld1q_f32(x + i),     vzero));
+                    vst1q_f32(y + i + 4, vmaxq_f32(vld1q_f32(x + i + 4), vzero));
+                }
+                for (; i < ne0; ++i) {
+                    y[i] = x[i] > 0.0f ? x[i] : 0.0f;
                 }
             } else {
                 for (; i < ne0; ++i) {
@@ -2931,6 +3066,449 @@ static ggml_status ggml_backend_freerknpu_compute_ssm_conv(ggml_tensor * op, ggm
 #endif
     {
         run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_fill(const ggml_tensor * op) {
+    return op->op == GGML_OP_FILL &&
+           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+           op->nb[0] == ggml_type_size(op->type);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_fill(ggml_tensor * dst) {
+    const float c = ggml_get_op_params_f32(dst, 0);
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    if (c == 0.0f && ggml_is_contiguous(dst)) {
+        std::memset(dst->data, 0, ggml_nbytes(dst));
+        return GGML_STATUS_SUCCESS;
+    }
+    const bool is_f16 = dst->type == GGML_TYPE_F16;
+    const ggml_fp16_t ch = is_f16 ? ggml_compute_fp32_to_fp16(c) : 0;
+    const int nw = (n_rows * ne0 >= 65536) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t r0 = n_rows * tid / n_w;
+        const int64_t r1 = n_rows * (tid + 1) / n_w;
+        const float32x4_t vc = vdupq_n_f32(c);
+        const uint16x8_t vch = vdupq_n_u16(ch);
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+            char * p = static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            int64_t i = 0;
+            if (is_f16) {
+                auto * ph = reinterpret_cast<uint16_t *>(p);
+                for (; i + 8 <= ne0; i += 8) {
+                    vst1q_u16(ph + i, vch);
+                }
+                for (; i < ne0; ++i) {
+                    ph[i] = ch;
+                }
+            } else {
+                auto * pf = reinterpret_cast<float *>(p);
+                for (; i + 8 <= ne0; i += 8) {
+                    vst1q_f32(pf + i,     vc);
+                    vst1q_f32(pf + i + 4, vc);
+                }
+                for (; i < ne0; ++i) {
+                    pf[i] = c;
+                }
+            }
+        }
+    };
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_get_rows(const ggml_tensor * op) {
+    if (op->op != GGML_OP_GET_ROWS || !op->src[0] || !op->src[1]) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0], * s1 = op->src[1];
+    if (s1->type != GGML_TYPE_I32 || s1->ne[3] != 1) {
+        return false;
+    }
+    if (s0->ne[2] != s1->ne[1] || s0->ne[3] != s1->ne[2]) {
+        return false;
+    }
+    const bool ok_type = (s0->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32) ||
+                         (op->type == GGML_TYPE_F32 &&
+                          (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16 ||
+                           s0->type == GGML_TYPE_BF16 || s0->type == GGML_TYPE_Q8_0));
+    return ok_type && s0->nb[0] == ggml_type_size(s0->type) && op->nb[0] == ggml_type_size(op->type);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_get_rows(ggml_tensor * dst) {
+    const ggml_tensor * s0 = dst->src[0], * s1 = dst->src[1];
+    const int64_t nc = s0->ne[0];
+    const int64_t ne10 = s1->ne[0], ne11 = s1->ne[1], nr = ggml_nelements(s1);
+    const ggml_to_float_t to_f32 = ggml_get_type_traits(s0->type)->to_float;
+    const int nw = (nr * nc >= 32768) ? std::min<int>(4, static_cast<int>(nr)) : 1;
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t r0 = nr * tid / n_w;
+        const int64_t r1 = nr * (tid + 1) / n_w;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i12 = r / (ne11 * ne10);
+            const int64_t i11 = (r - i12 * ne11 * ne10) / ne10;
+            const int64_t i10 = r - i12 * ne11 * ne10 - i11 * ne10;
+            const int64_t row = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(s1->data) + i10 * s1->nb[0] + i11 * s1->nb[1] + i12 * s1->nb[2]);
+            const char * src_r = static_cast<const char *>(s0->data) + row * s0->nb[1] + i11 * s0->nb[2] + i12 * s0->nb[3];
+            char * dst_r = static_cast<char *>(dst->data) + i10 * dst->nb[1] + i11 * dst->nb[2] + i12 * dst->nb[3];
+            if (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_I32) {
+                std::memcpy(dst_r, src_r, size_t(nc) * 4);
+            } else if (s0->type == GGML_TYPE_F16) {
+                const auto * sh = reinterpret_cast<const uint16_t *>(src_r);
+                auto * df = reinterpret_cast<float *>(dst_r);
+                int64_t j = 0;
+                for (; j + 8 <= nc; j += 8) {
+                    float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(sh + j));
+                    vst1q_f32(df + j,     vcvt_f32_f16(vget_low_f16(h)));
+                    vst1q_f32(df + j + 4, vcvt_f32_f16(vget_high_f16(h)));
+                }
+                for (; j < nc; ++j) {
+                    df[j] = ggml_compute_fp16_to_fp32(sh[j]);
+                }
+            } else if (s0->type == GGML_TYPE_BF16) {
+                const auto * sb = reinterpret_cast<const uint16_t *>(src_r);
+                auto * df = reinterpret_cast<float *>(dst_r);
+                int64_t j = 0;
+                for (; j + 8 <= nc; j += 8) {
+                    uint16x8_t b = vld1q_u16(sb + j);
+                    vst1q_f32(df + j,     vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16)));
+                    vst1q_f32(df + j + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b), 16)));
+                }
+                for (; j < nc; ++j) {
+                    uint32_t bits = static_cast<uint32_t>(sb[j]) << 16;
+                    std::memcpy(df + j, &bits, sizeof(float));
+                }
+            } else {
+                to_f32(src_r, reinterpret_cast<float *>(dst_r), nc);
+            }
+        }
+    };
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_repeat(const ggml_tensor * op) {
+    return op->op == GGML_OP_REPEAT && op->src[0] &&
+           op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+           op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
+           ggml_can_repeat(op->src[0], op);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_repeat(ggml_tensor * dst) {
+    const ggml_tensor * s0 = dst->src[0];
+    const int64_t ne00 = s0->ne[0], ne01 = s0->ne[1], ne02 = s0->ne[2], ne03 = s0->ne[3];
+    const int64_t nr0 = dst->ne[0] / ne00;
+    const int64_t ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int nw = (n_rows * dst->ne[0] >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+    auto run_worker = [&](int tid, int n_w) {
+        const int64_t r0 = n_rows * tid / n_w;
+        const int64_t r1 = n_rows * (tid + 1) / n_w;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+            const char * src_r = static_cast<const char *>(s0->data) +
+                (i1 % ne01) * s0->nb[1] + (i2 % ne02) * s0->nb[2] + (i3 % ne03) * s0->nb[3];
+            char * dst_r = static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            for (int64_t rep = 0; rep < nr0; ++rep) {
+                std::memcpy(dst_r + rep * size_t(ne00) * sizeof(float), src_r, size_t(ne00) * sizeof(float));
+            }
+        }
+    };
+#ifdef GGML_USE_OPENMP
+    if (nw > 1) {
+        #pragma omp parallel num_threads(nw)
+        {
+            run_worker(omp_get_thread_num(), omp_get_num_threads());
+        }
+    } else
+#endif
+    {
+        run_worker(0, 1);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+// 4x4 NEON cache-tiled 2D transpose: dst[r * dst_ld + c] = src[c * src_ld + r].
+static void transpose_2d_f32_neon(
+        const float * src, size_t src_ld, float * dst, size_t dst_ld, int64_t dst_rows, int64_t dst_cols) {
+    const int64_t r_tiles = (dst_rows + 63) / 64;
+    const int nw = (dst_rows * dst_cols >= 32768) ? std::min<int>(4, static_cast<int>(r_tiles)) : 1;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+    for (int64_t rt = 0; rt < r_tiles; ++rt) {
+        const int64_t rb = rt * 64;
+        const int64_t re = std::min<int64_t>(rb + 64, dst_rows);
+        const int64_t re4 = rb + ((re - rb) & ~int64_t(3));
+        for (int64_t cb = 0; cb < dst_cols; cb += 64) {
+            const int64_t ce = std::min<int64_t>(cb + 64, dst_cols);
+            const int64_t ce4 = cb + ((ce - cb) & ~int64_t(3));
+            for (int64_t r = rb; r < re4; r += 4) {
+                for (int64_t c = cb; c < ce4; c += 4) {
+                    float32x4_t v0 = vld1q_f32(src + (c + 0) * src_ld + r);
+                    float32x4_t v1 = vld1q_f32(src + (c + 1) * src_ld + r);
+                    float32x4_t v2 = vld1q_f32(src + (c + 2) * src_ld + r);
+                    float32x4_t v3 = vld1q_f32(src + (c + 3) * src_ld + r);
+                    float32x4_t t0 = vtrn1q_f32(v0, v1), t1 = vtrn2q_f32(v0, v1);
+                    float32x4_t t2 = vtrn1q_f32(v2, v3), t3 = vtrn2q_f32(v2, v3);
+                    vst1q_f32(dst + (r + 0) * dst_ld + c,
+                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                    vst1q_f32(dst + (r + 1) * dst_ld + c,
+                              vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                    vst1q_f32(dst + (r + 2) * dst_ld + c,
+                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                    vst1q_f32(dst + (r + 3) * dst_ld + c,
+                              vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                }
+                for (int64_t c = ce4; c < ce; ++c) {
+                    dst[(r + 0) * dst_ld + c] = src[c * src_ld + r + 0];
+                    dst[(r + 1) * dst_ld + c] = src[c * src_ld + r + 1];
+                    dst[(r + 2) * dst_ld + c] = src[c * src_ld + r + 2];
+                    dst[(r + 3) * dst_ld + c] = src[c * src_ld + r + 3];
+                }
+            }
+            for (int64_t r = re4; r < re; ++r) {
+                for (int64_t c = cb; c < ce; ++c) {
+                    dst[r * dst_ld + c] = src[c * src_ld + r];
+                }
+            }
+        }
+    }
+}
+
+static bool freerknpu_supports_cpy(const ggml_tensor * op) {
+    if ((op->op != GGML_OP_CPY && op->op != GGML_OP_CONT && op->op != GGML_OP_DUP) || !op->src[0]) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    const bool ok_s = s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16;
+    const bool ok_d = op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
+    return ok_s && ok_d && ggml_nelements(s0) == ggml_nelements(op);
+}
+
+static ggml_status ggml_backend_freerknpu_compute_cpy(ggml_tensor * dst) {
+    const ggml_tensor * s0 = dst->src[0];
+    const int64_t n = ggml_nelements(s0);
+    if (n == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const bool s_f32 = s0->type == GGML_TYPE_F32, d_f32 = dst->type == GGML_TYPE_F32;
+    if (ggml_is_contiguous(s0) && ggml_is_contiguous(dst)) {
+        if (s_f32 == d_f32) {
+            std::memcpy(dst->data, s0->data, ggml_nbytes(s0));
+            return GGML_STATUS_SUCCESS;
+        }
+        const int nw = (n >= 32768) ? 4 : 1;
+        auto conv_worker = [&](int tid, int n_w) {
+            const int64_t i0 = (n * tid / n_w) & ~int64_t(7);
+            const int64_t i1 = (tid + 1 == n_w) ? n : ((n * (tid + 1) / n_w) & ~int64_t(7));
+            int64_t i = i0;
+            if (s_f32) {
+                const auto * sf = static_cast<const float *>(s0->data);
+                auto * dh = static_cast<uint16_t *>(dst->data);
+                for (; i + 8 <= i1; i += 8) {
+                    vst1q_u16(dh + i, vreinterpretq_u16_f16(
+                        vcombine_f16(vcvt_f16_f32(vld1q_f32(sf + i)), vcvt_f16_f32(vld1q_f32(sf + i + 4)))));
+                }
+                for (; i < i1; ++i) {
+                    dh[i] = ggml_compute_fp32_to_fp16(sf[i]);
+                }
+            } else {
+                const auto * sh = static_cast<const uint16_t *>(s0->data);
+                auto * df = static_cast<float *>(dst->data);
+                for (; i + 8 <= i1; i += 8) {
+                    float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(sh + i));
+                    vst1q_f32(df + i,     vcvt_f32_f16(vget_low_f16(h)));
+                    vst1q_f32(df + i + 4, vcvt_f32_f16(vget_high_f16(h)));
+                }
+                for (; i < i1; ++i) {
+                    df[i] = ggml_compute_fp16_to_fp32(sh[i]);
+                }
+            }
+        };
+#ifdef GGML_USE_OPENMP
+        if (nw > 1) {
+            #pragma omp parallel num_threads(nw)
+            {
+                conv_worker(omp_get_thread_num(), omp_get_num_threads());
+            }
+        } else
+#endif
+        {
+            conv_worker(0, 1);
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+    if (s_f32 && d_f32 && ggml_are_same_shape(s0, dst)) {
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+        if (s0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
+            const int64_t n_rows = ne1 * ne2 * ne3;
+            const int nw = (n >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+#ifdef GGML_USE_OPENMP
+            #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+            for (int64_t r = 0; r < n_rows; ++r) {
+                const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+                std::memcpy(static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3],
+                            static_cast<const char *>(s0->data) + i1 * s0->nb[1] + i2 * s0->nb[2] + i3 * s0->nb[3],
+                            size_t(ne0) * sizeof(float));
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+        if (s0->nb[1] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            (s0->nb[0] % sizeof(float)) == 0 && (dst->nb[1] % sizeof(float)) == 0) {
+            const size_t src_ld = s0->nb[0] / sizeof(float);
+            const size_t dst_ld = dst->nb[1] / sizeof(float);
+            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                    const auto * sp = reinterpret_cast<const float *>(
+                        static_cast<const char *>(s0->data) + i2 * s0->nb[2] + i3 * s0->nb[3]);
+                    auto * dp = reinterpret_cast<float *>(
+                        static_cast<char *>(dst->data) + i2 * dst->nb[2] + i3 * dst->nb[3]);
+                    transpose_2d_f32_neon(sp, src_ld, dp, dst_ld, ne1, ne0);
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+    int64_t i10 = 0, i11 = 0, i12 = 0, i13 = 0;
+    for (int64_t i03 = 0; i03 < s0->ne[3]; ++i03) {
+        for (int64_t i02 = 0; i02 < s0->ne[2]; ++i02) {
+            for (int64_t i01 = 0; i01 < s0->ne[1]; ++i01) {
+                for (int64_t i00 = 0; i00 < s0->ne[0]; ++i00) {
+                    const char * sp = static_cast<const char *>(s0->data) +
+                        i00 * s0->nb[0] + i01 * s0->nb[1] + i02 * s0->nb[2] + i03 * s0->nb[3];
+                    char * dp = static_cast<char *>(dst->data) +
+                        i10 * dst->nb[0] + i11 * dst->nb[1] + i12 * dst->nb[2] + i13 * dst->nb[3];
+                    if (s_f32 && d_f32) {
+                        *reinterpret_cast<float *>(dp) = *reinterpret_cast<const float *>(sp);
+                    } else if (!s_f32 && !d_f32) {
+                        *reinterpret_cast<uint16_t *>(dp) = *reinterpret_cast<const uint16_t *>(sp);
+                    } else if (s_f32) {
+                        *reinterpret_cast<uint16_t *>(dp) = ggml_compute_fp32_to_fp16(*reinterpret_cast<const float *>(sp));
+                    } else {
+                        *reinterpret_cast<float *>(dp) = ggml_compute_fp16_to_fp32(*reinterpret_cast<const uint16_t *>(sp));
+                    }
+                    if (++i10 == dst->ne[0]) {
+                        i10 = 0;
+                        if (++i11 == dst->ne[1]) {
+                            i11 = 0;
+                            if (++i12 == dst->ne[2]) {
+                                i12 = 0;
+                                ++i13;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool freerknpu_supports_concat(const ggml_tensor * op) {
+    if (op->op != GGML_OP_CONCAT || !op->src[0] || !op->src[1]) {
+        return false;
+    }
+    const int32_t dim = ggml_get_op_params_i32(op, 0);
+    return dim >= 0 && dim < 4 &&
+           op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+           op->nb[0] == sizeof(float);
+}
+
+static void concat_copy_plane_f32(
+        const ggml_tensor * src, const char * sp, char * dp, size_t d_nb1, int64_t rows, int64_t cols) {
+    if (src->nb[0] == sizeof(float)) {
+        const int nw = (rows * cols >= 32768) ? std::min<int>(4, static_cast<int>(rows)) : 1;
+#ifdef GGML_USE_OPENMP
+        #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+        for (int64_t r = 0; r < rows; ++r) {
+            std::memcpy(dp + r * d_nb1, sp + r * src->nb[1], size_t(cols) * sizeof(float));
+        }
+        return;
+    }
+    if (src->nb[1] == sizeof(float) && (src->nb[0] % sizeof(float)) == 0 && (d_nb1 % sizeof(float)) == 0) {
+        transpose_2d_f32_neon(reinterpret_cast<const float *>(sp), src->nb[0] / sizeof(float),
+                              reinterpret_cast<float *>(dp), d_nb1 / sizeof(float), rows, cols);
+        return;
+    }
+    const int nw = (rows * cols >= 32768) ? std::min<int>(4, static_cast<int>(rows)) : 1;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+        auto * y = reinterpret_cast<float *>(dp + r * d_nb1);
+        const char * xr = sp + r * src->nb[1];
+        for (int64_t c = 0; c < cols; ++c) {
+            y[c] = *reinterpret_cast<const float *>(xr + c * src->nb[0]);
+        }
+    }
+}
+
+static ggml_status ggml_backend_freerknpu_compute_concat(ggml_tensor * dst) {
+    const ggml_tensor * s0 = dst->src[0], * s1 = dst->src[1];
+    const int32_t dim = ggml_get_op_params_i32(dst, 0);
+    const int64_t ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    if (dim == 0) {
+        const size_t x1_off = size_t(s0->ne[0]) * sizeof(float);
+        for (int64_t i3 = 0; i3 < ne3; ++i3) {
+            for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                char * dp = static_cast<char *>(dst->data) + i2 * dst->nb[2] + i3 * dst->nb[3];
+                concat_copy_plane_f32(s0, static_cast<const char *>(s0->data) + i2 * s0->nb[2] + i3 * s0->nb[3],
+                                      dp, dst->nb[1], ne1, s0->ne[0]);
+                concat_copy_plane_f32(s1, static_cast<const char *>(s1->data) + i2 * s1->nb[2] + i3 * s1->nb[3],
+                                      dp + x1_off, dst->nb[1], ne1, s1->ne[0]);
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int nw = (n_rows * dst->ne[0] >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(nw) if (nw > 1)
+#endif
+    for (int64_t r = 0; r < n_rows; ++r) {
+        int64_t idx[4] = { 0, r % ne1, (r / ne1) % ne2, r / (ne1 * ne2) };
+        char * dp = static_cast<char *>(dst->data) + idx[1] * dst->nb[1] + idx[2] * dst->nb[2] + idx[3] * dst->nb[3];
+        const ggml_tensor * src = (idx[dim] < s0->ne[dim]) ? s0 : s1;
+        if (src == s1) {
+            idx[dim] -= s0->ne[dim];
+        }
+        const char * sp = static_cast<const char *>(src->data) +
+            idx[1] * src->nb[1] + idx[2] * src->nb[2] + idx[3] * src->nb[3];
+        if (src->nb[0] == sizeof(float)) {
+            std::memcpy(dp, sp, size_t(dst->ne[0]) * sizeof(float));
+        } else {
+            auto * y = reinterpret_cast<float *>(dp);
+            for (int64_t c = 0; c < dst->ne[0]; ++c) {
+                y[c] = *reinterpret_cast<const float *>(sp + c * src->nb[0]);
+            }
+        }
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -4204,15 +4782,29 @@ static ggml_status ggml_backend_freerknpu_exec_single(freerknpu_ctx * ctx, ggml_
         case GGML_OP_RMS_NORM:
             return ggml_backend_freerknpu_compute_rms_norm(op, nullptr, op);
         case GGML_OP_MUL:
-            return ggml_backend_freerknpu_compute_bin_f32<true>(op);
+            return ggml_backend_freerknpu_compute_bin_f32<1>(op);
         case GGML_OP_ADD:
-            return ggml_backend_freerknpu_compute_bin_f32<false>(op);
+            return ggml_backend_freerknpu_compute_bin_f32<0>(op);
+        case GGML_OP_SUB:
+            return ggml_backend_freerknpu_compute_bin_f32<2>(op);
         case GGML_OP_SCALE:
             return ggml_backend_freerknpu_compute_scale(op);
         case GGML_OP_UNARY:
             return ggml_backend_freerknpu_compute_unary(op);
         case GGML_OP_SSM_CONV:
             return ggml_backend_freerknpu_compute_ssm_conv(op);
+        case GGML_OP_FILL:
+            return ggml_backend_freerknpu_compute_fill(op);
+        case GGML_OP_GET_ROWS:
+            return ggml_backend_freerknpu_compute_get_rows(op);
+        case GGML_OP_REPEAT:
+            return ggml_backend_freerknpu_compute_repeat(op);
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+            return ggml_backend_freerknpu_compute_cpy(op);
+        case GGML_OP_CONCAT:
+            return ggml_backend_freerknpu_compute_concat(op);
         case GGML_OP_ROPE:
             return ggml_backend_freerknpu_compute_rope(ctx, op);
         case GGML_OP_SET_ROWS:
@@ -4243,6 +4835,7 @@ static bool is_view_or_empty(const ggml_tensor * t) {
 static bool is_deferrable_post_op(const ggml_tensor * t) {
     switch (t->op) {
         case GGML_OP_ADD:
+        case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_SCALE:
         case GGML_OP_RMS_NORM:
@@ -4611,6 +5204,7 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
             return freerknpu_supports_rms_norm(op);
         case GGML_OP_MUL:
         case GGML_OP_ADD:
+        case GGML_OP_SUB:
             return freerknpu_supports_bin_f32(op);
         case GGML_OP_SCALE:
             return freerknpu_supports_scale(op);
@@ -4618,6 +5212,18 @@ static bool ggml_backend_freerknpu_device_supports_op(ggml_backend_dev_t, const 
             return freerknpu_supports_unary(op);
         case GGML_OP_SSM_CONV:
             return freerknpu_supports_ssm_conv(op);
+        case GGML_OP_FILL:
+            return freerknpu_supports_fill(op);
+        case GGML_OP_GET_ROWS:
+            return freerknpu_supports_get_rows(op);
+        case GGML_OP_REPEAT:
+            return freerknpu_supports_repeat(op);
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+            return freerknpu_supports_cpy(op);
+        case GGML_OP_CONCAT:
+            return freerknpu_supports_concat(op);
         case GGML_OP_ROPE:
             return freerknpu_supports_rope(op);
         case GGML_OP_SET_ROWS:
