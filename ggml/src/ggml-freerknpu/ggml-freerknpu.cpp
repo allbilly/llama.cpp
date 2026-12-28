@@ -827,9 +827,9 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat_group(
     return GGML_STATUS_SUCCESS;
 }
 
-static bool can_batch_i8_mul_mat(const ggml_tensor * op) {
+static bool can_batch_i8_mul_mat(const ggml_tensor * op, bool allow_tiny = false) {
     if (!freerknpu_supports_mul_mat(op) || !is_i8_weight_type(op->src[0]->type) ||
-        use_inline_tiny_gemv(op->src[0], op->src[1]) ||
+        (!allow_tiny && use_inline_tiny_gemv(op->src[0], op->src[1])) ||
         !ggml_is_matrix(op->src[0]) || !ggml_is_matrix(op->src[1]) || !ggml_is_matrix(op)) {
         return false;
     }
@@ -1800,6 +1800,9 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                     const float16_t * k_row = reinterpret_cast<const float16_t *>(k_base + size_t(j) * nbk1);
                     for (int ik = 0; ik < n_kv_k; ++ik) {
                         const float16_t * kj = k_row + size_t(ik) * k_h_stride;
+                        if (ik + 2 < n_kv_k) {
+                            __builtin_prefetch(k_row + size_t(ik + 2) * k_h_stride, 0, 0);
+                        }
                         for (int u0 = 0; u0 < rk2; u0 += 8) {
                             const int nu = std::min(8, rk2 - u0);
                             const int h0 = ik * rk2 + u0;
@@ -1896,35 +1899,59 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                         } else if (rv2 == 2) {
                             const float16_t p0 = static_cast<float16_t>(sc_row[h0 + 0] * inv_l[h0 + 0]);
                             const float16_t p1 = static_cast<float16_t>(sc_row[h0 + 1] * inv_l[h0 + 1]);
-                            if (p0 == static_cast<float16_t>(0.0f) && p1 == static_cast<float16_t>(0.0f)) {
+                            const bool nz0 = (p0 != static_cast<float16_t>(0.0f));
+                            const bool nz1 = (p1 != static_cast<float16_t>(0.0f));
+                            if (!nz0 && !nz1) {
                                 continue;
                             }
-                            float16_t * ah0 = acc_h + size_t(h0 + 0) * dv;
-                            float16_t * ah1 = acc_h + size_t(h0 + 1) * dv;
-                            for (int d0 = 0; d0 < dv; d0 += 16) {
-                                const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
-                                vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vv0, p0));
-                                vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vv1, p0));
-                                vst1q_f16(ah1 + d0, vfmaq_n_f16(vld1q_f16(ah1 + d0), vv0, p1));
-                                vst1q_f16(ah1 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah1 + d0 + 8), vv1, p1));
+                            if (nz0 && nz1) {
+                                float16_t * ah0 = acc_h + size_t(h0 + 0) * dv;
+                                float16_t * ah1 = acc_h + size_t(h0 + 1) * dv;
+                                for (int d0 = 0; d0 < dv; d0 += 16) {
+                                    const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
+                                    vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vv0, p0));
+                                    vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vv1, p0));
+                                    vst1q_f16(ah1 + d0, vfmaq_n_f16(vld1q_f16(ah1 + d0), vv0, p1));
+                                    vst1q_f16(ah1 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah1 + d0 + 8), vv1, p1));
+                                }
+                            } else {
+                                const float16_t p = nz0 ? p0 : p1;
+                                float16_t * ah = acc_h + size_t(h0 + (nz0 ? 0 : 1)) * dv;
+                                for (int d0 = 0; d0 < dv; d0 += 16) {
+                                    vst1q_f16(ah + d0, vfmaq_n_f16(vld1q_f16(ah + d0), vld1q_f16(vj + d0), p));
+                                    vst1q_f16(ah + d0 + 8, vfmaq_n_f16(vld1q_f16(ah + d0 + 8), vld1q_f16(vj + d0 + 8), p));
+                                }
                             }
                         } else {
                             float16_t p_loc[16];
-                            bool any_nz = false;
+                            int u_nz[16];
+                            int n_nz = 0;
                             for (int u = 0; u < rv2; ++u) {
                                 const float16_t p = static_cast<float16_t>(sc_row[h0 + u] * inv_l[h0 + u]);
-                                p_loc[u] = p;
-                                any_nz |= (p != static_cast<float16_t>(0.0f));
+                                if (p != static_cast<float16_t>(0.0f)) {
+                                    p_loc[n_nz] = p;
+                                    u_nz[n_nz] = u;
+                                    ++n_nz;
+                                }
                             }
-                            if (!any_nz) {
+                            if (n_nz == 0) {
                                 continue;
                             }
-                            for (int d0 = 0; d0 < dv; d0 += 16) {
-                                const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
-                                for (int u = 0; u < rv2; ++u) {
-                                    float16_t * ah = acc_h + size_t(h0 + u) * dv + d0;
-                                    vst1q_f16(ah, vfmaq_n_f16(vld1q_f16(ah), vv0, p_loc[u]));
-                                    vst1q_f16(ah + 8, vfmaq_n_f16(vld1q_f16(ah + 8), vv1, p_loc[u]));
+                            if (n_nz == 1) {
+                                const float16_t p0 = p_loc[0];
+                                float16_t * ah0 = acc_h + size_t(h0 + u_nz[0]) * dv;
+                                for (int d0 = 0; d0 < dv; d0 += 16) {
+                                    vst1q_f16(ah0 + d0, vfmaq_n_f16(vld1q_f16(ah0 + d0), vld1q_f16(vj + d0), p0));
+                                    vst1q_f16(ah0 + d0 + 8, vfmaq_n_f16(vld1q_f16(ah0 + d0 + 8), vld1q_f16(vj + d0 + 8), p0));
+                                }
+                            } else {
+                                for (int d0 = 0; d0 < dv; d0 += 16) {
+                                    const float16x8_t vv0 = vld1q_f16(vj + d0), vv1 = vld1q_f16(vj + d0 + 8);
+                                    for (int k_nz = 0; k_nz < n_nz; ++k_nz) {
+                                        float16_t * ah = acc_h + size_t(h0 + u_nz[k_nz]) * dv + d0;
+                                        vst1q_f16(ah, vfmaq_n_f16(vld1q_f16(ah), vv0, p_loc[k_nz]));
+                                        vst1q_f16(ah + 8, vfmaq_n_f16(vld1q_f16(ah + 8), vv1, p_loc[k_nz]));
+                                    }
                                 }
                             }
                         }
@@ -4716,6 +4743,36 @@ static ggml_status ggml_backend_freerknpu_compute_mul_mat_id(freerknpu_ctx * ctx
     return GGML_STATUS_SUCCESS;
 }
 
+static void prewarm_i8_experts_glu(const ggml_tensor * wg, const ggml_tensor * wu, const ggml_tensor * wd) {
+    if (!wg || !wu || !wd || wg->ne[2] <= 1 || wg->ne[2] > 128) {
+        return;
+    }
+    ggml_backend_buffer_t wbuf = wg->view_src ? wg->view_src->buffer : wg->buffer;
+    if (!wbuf || wbuf->buft != ggml_backend_freerknpu_buffer_type() ||
+        ggml_backend_buffer_get_usage(wbuf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return;
+    }
+    auto * cache = static_cast<freerknpu_buf_ctx *>(wbuf->context);
+    const uint32_t n = static_cast<uint32_t>(wd->ne[1]), k = static_cast<uint32_t>(wd->ne[0]);
+    const size_t nbytes = size_t(n) * wd->nb[1];
+    {
+        std::lock_guard<std::mutex> lock(cache->mu);
+        const uint8_t * last_ptr = static_cast<const uint8_t *>(wd->data) + size_t(wd->ne[2] - 1) * wd->nb[2];
+        if (find_weight_slice(cache, last_ptr, n, k, wd->type, nbytes)) {
+            return;
+        }
+    }
+    // Prepare gate/up/down together per expert so each expert stays in one IOMMU domain.
+    for (int64_t e = 0; e < wg->ne[2]; ++e) {
+        const int32_t ei = static_cast<int32_t>(e);
+        if (!get_or_prepare_i8_expert(wg, ei) ||
+            !get_or_prepare_i8_expert(wu, ei) ||
+            !get_or_prepare_i8_expert(wd, ei)) {
+            break;
+        }
+    }
+}
+
 static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
         freerknpu_ctx * ctx, ggml_tensor * op_g, ggml_tensor * op_u, ggml_tensor * op_d, int glu_op) {
     freerknpu_device * dev = ctx->dev.get();
@@ -4723,6 +4780,7 @@ static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
     const ggml_tensor * a = op_g->src[1], * ids = op_g->src[2];
     const uint32_t k_in = static_cast<uint32_t>(wg->ne[0]), n_out = static_cast<uint32_t>(wd->ne[1]);
     const int64_t n_as = wg->ne[2], n_ids = ids->ne[0], n_tokens = ids->ne[1], na1 = a->ne[1];
+    prewarm_i8_experts_glu(wg, wu, wd);
 
     // Fast path for single-token MoE decode: batch all active experts into 2 NPU submits.
     if (n_tokens == 1 && na1 == 1 && n_ids >= 2 && n_ids <= 32) {
@@ -5218,9 +5276,10 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
             }
         }
         // Group up to 4 MUL_MATs sharing the same input, deferring safe intervening post-ops (e.g. QKV bias/norm/RoPE).
-        if (can_batch_i8_mul_mat(op)) {
+        if (can_batch_i8_mul_mat(op, true)) {
             ggml_tensor * group[4] = { op };
             uint32_t count = 1;
+            bool any_large = !use_inline_tiny_gemv(op->src[0], op->src[1]);
             int last_idx = i;
             ggml_tensor * deferred[24];
             uint32_t n_def = 0;
@@ -5234,7 +5293,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 if (nxt->op == GGML_OP_MUL_MAT &&
                     nxt->src[1]->data == x_in->data &&
                     nxt->src[1]->ne[0] == x_in->ne[0] && nxt->src[1]->ne[1] == x_in->ne[1] &&
-                    can_batch_i8_mul_mat(nxt)) {
+                    can_batch_i8_mul_mat(nxt, true)) {
                     bool conflict = false;
                     for (uint32_t g = 0; g < count && !conflict; ++g) {
                         if (ranges_overlap(group[g]->data, ggml_nbytes(group[g]), nxt->data, ggml_nbytes(nxt))) {
@@ -5257,6 +5316,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                         break;
                     }
                     group[count++] = nxt;
+                    any_large |= !use_inline_tiny_gemv(nxt->src[0], nxt->src[1]);
                     last_idx = j;
                     commit_def = n_def;
                     continue;
@@ -5268,7 +5328,7 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
                 }
                 break;
             }
-            if (count > 1) {
+            if (count > 1 && any_large) {
                 const ggml_status status = ggml_backend_freerknpu_compute_mul_mat_group(ctx, group, count);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
