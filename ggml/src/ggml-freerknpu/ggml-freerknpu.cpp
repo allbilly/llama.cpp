@@ -1007,12 +1007,15 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         const float32x4_t vcut = vdupq_n_f32(-88.0f);
         const float32x4_t vzero = vdupq_n_f32(0.0f);
 
-        // Compute active key range across all queries to skip NPU on short prompts (e.g. pp128 in padded KV).
+        // Compute active key range and detect pure zero-bias causal mask once per layer.
         int all_jlo = 0, all_jhi = n_kv - 1;
+        int32_t causal_base = -1;
         if (mask) {
             all_jlo = n_kv;
             all_jhi = -1;
             const char * m0 = static_cast<const char *>(mask->data);
+            int causal_hi0 = -1;
+            bool pure_causal = true;
             for (int qi = 0; qi < n_q; ++qi) {
                 const uint16_t * mu = reinterpret_cast<const uint16_t *>(m0 + size_t(qi) * nbm1);
                 int lo, hi;
@@ -1023,6 +1026,37 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                 if (hi > all_jhi) {
                     all_jhi = hi;
                 }
+                if (pure_causal) {
+                    if (qi == 0) {
+                        causal_hi0 = hi;
+                    }
+                    const int exp_hi = std::min(n_kv - 1, causal_hi0 + qi);
+                    if (lo != 0 || hi < 0 || hi != exp_hi) {
+                        pure_causal = false;
+                    } else {
+                        uint16x8_t o0 = vdupq_n_u16(0), o1 = vdupq_n_u16(0);
+                        int c = 0;
+                        const int lim = hi + 1;
+                        for (; c + 16 <= lim; c += 16) {
+                            o0 = vorrq_u16(o0, vld1q_u16(mu + c));
+                            o1 = vorrq_u16(o1, vld1q_u16(mu + c + 8));
+                        }
+                        o0 = vorrq_u16(o0, o1);
+                        for (; c + 8 <= lim; c += 8) {
+                            o0 = vorrq_u16(o0, vld1q_u16(mu + c));
+                        }
+                        uint16_t acc = vmaxvq_u16(o0);
+                        for (; c < lim; ++c) {
+                            acc |= mu[c];
+                        }
+                        if (acc != 0) {
+                            pure_causal = false;
+                        }
+                    }
+                }
+            }
+            if (pure_causal && all_jlo == 0 && causal_hi0 >= 0) {
+                causal_base = causal_hi0;
             }
         }
         const int all_jlen = all_jhi >= all_jlo ? (all_jhi - all_jlo + 1) : 0;
@@ -1034,6 +1068,159 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         auto & s_f32 = ctx->fa_s;
         auto & o_f32 = ctx->fa_o;
         bool npu_ok = (all_jlen >= 384);
+        const bool k_contig = (nbk1 == size_t(dk) * sizeof(uint16_t));
+        const int n_kv_h = n_h / rk2;
+        const bool batch_kv = npu_ok && (n_kv_h > 1) && (rk2 == rv2) && (n_h % rk2 == 0) &&
+                              (all_jlen <= 4096) && (!mask || (nbm1 % sizeof(uint16_t)) == 0);
+        const size_t k_head_elems = size_t(all_jlen) * dk;
+        const size_t vt_head_elems = size_t(dv) * all_jlen;
+        const bool k_batch_contig = k_contig && (k->nb[2] == k_head_elems * sizeof(uint16_t));
+
+        // Single token-major pass over K/V for all KV heads avoids n_kv_h strided cache scans.
+        if (batch_kv) {
+            try {
+                if (!k_batch_contig) {
+                    k_tmp.resize(size_t(n_kv_h) * k_head_elems);
+                }
+                vt_f16.resize(size_t(n_kv_h) * vt_head_elems);
+            } catch (const std::bad_alloc &) {
+                npu_ok = false;
+            }
+            if (npu_ok) {
+                const int n_j8 = all_jlen / 8;
+#ifdef GGML_USE_OPENMP
+                #pragma omp parallel for num_threads(4) if (size_t(n_kv_h) * dv * all_jlen >= 32768)
+#endif
+                for (int jb = 0; jb < n_j8; ++jb) {
+                    const int jj = jb * 8;
+                    if (!k_batch_contig) {
+                        for (int j8 = 0; j8 < 8; ++j8) {
+                            const char * k_tok = static_cast<const char *>(k->data) + size_t(all_jlo + jj + j8) * nbk1;
+                            for (int ik = 0; ik < n_kv_h; ++ik) {
+                                std::memcpy(k_tmp.data() + size_t(ik) * k_head_elems + size_t(jj + j8) * dk,
+                                            k_tok + size_t(ik) * k->nb[2], size_t(dk) * sizeof(uint16_t));
+                            }
+                        }
+                    }
+                    const char * v_t0 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 0) * nbv1;
+                    const char * v_t1 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 1) * nbv1;
+                    const char * v_t2 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 2) * nbv1;
+                    const char * v_t3 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 3) * nbv1;
+                    const char * v_t4 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 4) * nbv1;
+                    const char * v_t5 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 5) * nbv1;
+                    const char * v_t6 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 6) * nbv1;
+                    const char * v_t7 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 7) * nbv1;
+                    for (int iv = 0; iv < n_kv_h; ++iv) {
+                        const size_t h_off = size_t(iv) * v->nb[2];
+                        const uint16_t * vr0 = reinterpret_cast<const uint16_t *>(v_t0 + h_off);
+                        const uint16_t * vr1 = reinterpret_cast<const uint16_t *>(v_t1 + h_off);
+                        const uint16_t * vr2 = reinterpret_cast<const uint16_t *>(v_t2 + h_off);
+                        const uint16_t * vr3 = reinterpret_cast<const uint16_t *>(v_t3 + h_off);
+                        const uint16_t * vr4 = reinterpret_cast<const uint16_t *>(v_t4 + h_off);
+                        const uint16_t * vr5 = reinterpret_cast<const uint16_t *>(v_t5 + h_off);
+                        const uint16_t * vr6 = reinterpret_cast<const uint16_t *>(v_t6 + h_off);
+                        const uint16_t * vr7 = reinterpret_cast<const uint16_t *>(v_t7 + h_off);
+                        uint16_t * vt_dst = vt_f16.data() + size_t(iv) * vt_head_elems;
+                        for (int d0 = 0; d0 < dv; d0 += 8) {
+                            uint16x8_t r0 = vld1q_u16(vr0 + d0), r1 = vld1q_u16(vr1 + d0);
+                            uint16x8_t r2 = vld1q_u16(vr2 + d0), r3 = vld1q_u16(vr3 + d0);
+                            uint16x8_t r4 = vld1q_u16(vr4 + d0), r5 = vld1q_u16(vr5 + d0);
+                            uint16x8_t r6 = vld1q_u16(vr6 + d0), r7 = vld1q_u16(vr7 + d0);
+                            uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
+                            uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
+                            uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
+                            uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+                            uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                            uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                            uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                            uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                            uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                            uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                            uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                            uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                            uint64x2_t c[8] = {
+                                vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                                vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                                vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                                vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                                vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                                vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                                vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                                vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                            };
+                            for (int k8 = 0; k8 < 8; ++k8) {
+                                vst1q_u16(vt_dst + size_t(d0 + k8) * all_jlen + jj, vreinterpretq_u16_u64(c[k8]));
+                            }
+                        }
+                    }
+                }
+                for (int jj = n_j8 * 8; jj < all_jlen; ++jj) {
+                    if (!k_batch_contig) {
+                        const char * k_tok = static_cast<const char *>(k->data) + size_t(all_jlo + jj) * nbk1;
+                        for (int ik = 0; ik < n_kv_h; ++ik) {
+                            std::memcpy(k_tmp.data() + size_t(ik) * k_head_elems + size_t(jj) * dk,
+                                        k_tok + size_t(ik) * k->nb[2], size_t(dk) * sizeof(uint16_t));
+                        }
+                    }
+                    const char * v_tok = static_cast<const char *>(v->data) + size_t(all_jlo + jj) * nbv1;
+                    for (int iv = 0; iv < n_kv_h; ++iv) {
+                        const uint16_t * vj = reinterpret_cast<const uint16_t *>(v_tok + size_t(iv) * v->nb[2]);
+                        uint16_t * vt_dst = vt_f16.data() + size_t(iv) * vt_head_elems;
+                        for (int d0 = 0; d0 < dv; ++d0) {
+                            vt_dst[size_t(d0) * all_jlen + jj] = vj[d0];
+                        }
+                    }
+                }
+                // Run all n_kv_h KV heads in one continuous NPU/CPU pipeline call.
+                const bool direct_dst = (dst->nb[0] == sizeof(float)) &&
+                                        ((dst->nb[1] % sizeof(float)) == 0) &&
+                                        ((dst->nb[2] % sizeof(float)) == 0);
+                if (direct_dst) {
+                    bool alloc_ok = true;
+                    try {
+                        q_f16.resize(size_t(n_h) * n_q * dk);
+                    } catch (const std::bad_alloc &) {
+                        alloc_ok = false;
+                    }
+                    if (alloc_ok) {
+                        const uint32_t total_q = static_cast<uint32_t>(n_h * n_q);
+#ifdef GGML_USE_OPENMP
+                        #pragma omp parallel for num_threads(4) if (size_t(total_q) * dk >= 32768)
+#endif
+                        for (uint32_t r = 0; r < total_q; ++r) {
+                            const int h = int(r) / n_q;
+                            const int qi = int(r) % n_q;
+                            const float * qs = reinterpret_cast<const float *>(
+                                static_cast<const char *>(q->data) + size_t(h) * q->nb[2] + size_t(qi) * nbq1);
+                            uint16_t * qd = q_f16.data() + size_t(r) * dk;
+                            for (int d = 0; d < dk; d += 8) {
+                                float32x4_t v0 = vmulq_f32(vld1q_f32(qs + d + 0), vscale);
+                                float32x4_t v1 = vmulq_f32(vld1q_f32(qs + d + 4), vscale);
+                                vst1q_u16(qd + d, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(v0), vcvt_f16_f32(v1))));
+                            }
+                        }
+                        const uint16_t * k_batch_ptr = k_batch_contig
+                            ? reinterpret_cast<const uint16_t *>(static_cast<const char *>(k->data) + size_t(all_jlo) * nbk1)
+                            : k_tmp.data();
+                        const uint16_t * mask_ptr = mask
+                            ? (reinterpret_cast<const uint16_t *>(mask->data) + all_jlo)
+                            : nullptr;
+                        const uint32_t mask_stride = mask ? static_cast<uint32_t>(nbm1 / sizeof(uint16_t)) : 0;
+                        const uint32_t out_h_stride = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
+                        const uint32_t out_q_stride = static_cast<uint32_t>(dst->nb[2] / sizeof(float));
+                        const int fa_rc = freerknpu_flash_attn_f16(
+                            dev, static_cast<uint32_t>(n_kv_h), static_cast<uint32_t>(rk2),
+                            static_cast<uint32_t>(n_q), static_cast<uint32_t>(dk), static_cast<uint32_t>(dv),
+                            static_cast<uint32_t>(all_jlen), q_f16.data(), k_batch_ptr,
+                            vt_f16.data(), mask_ptr, mask_stride, causal_base, logit_softcap,
+                            reinterpret_cast<float *>(dst->data), out_h_stride, out_q_stride);
+                        if (fa_rc == 0) {
+                            return GGML_STATUS_SUCCESS;
+                        }
+                    }
+                }
+            }
+        }
 
         for (int ha = 0; ha < n_h && npu_ok;) {
             const int ik2 = ha / rk2, iv2 = ha / rv2;
@@ -1044,77 +1231,145 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
             const int gh = hb - ha;
             const char * k_head = static_cast<const char *>(k->data) + size_t(ik2) * k->nb[2];
             const char * v_head = static_cast<const char *>(v->data) + size_t(iv2) * v->nb[2];
-            const bool k_contig = (nbk1 == size_t(dk) * sizeof(uint16_t));
 
-            // Extract K and transpose V once per KV head (jj-outer to stream each V row once).
-            try {
+            if (!batch_kv) {
+                // Extract K and transpose V once per KV head (jj-outer to stream each V row once).
+                try {
+                    if (!k_contig) {
+                        k_tmp.resize(k_head_elems);
+                    }
+                    vt_f16.resize(vt_head_elems);
+                } catch (const std::bad_alloc &) {
+                    npu_ok = false;
+                    break;
+                }
                 if (!k_contig) {
-                    k_tmp.resize(size_t(all_jlen) * dk);
-                }
-                vt_f16.resize(size_t(dv) * all_jlen);
-            } catch (const std::bad_alloc &) {
-                npu_ok = false;
-                break;
-            }
-            if (!k_contig) {
 #ifdef GGML_USE_OPENMP
-                #pragma omp parallel for num_threads(4) if (size_t(all_jlen) * dk >= 32768)
+                    #pragma omp parallel for num_threads(4) if (size_t(all_jlen) * dk >= 32768)
 #endif
-                for (int jj = 0; jj < all_jlen; ++jj) {
-                    std::memcpy(k_tmp.data() + size_t(jj) * dk, k_head + size_t(all_jlo + jj) * nbk1,
-                                size_t(dk) * sizeof(uint16_t));
+                    for (int jj = 0; jj < all_jlen; ++jj) {
+                        std::memcpy(k_tmp.data() + size_t(jj) * dk, k_head + size_t(all_jlo + jj) * nbk1,
+                                    size_t(dk) * sizeof(uint16_t));
+                    }
                 }
-            }
-            const int n_j8 = all_jlen / 8;
+                const int n_j8 = all_jlen / 8;
 #ifdef GGML_USE_OPENMP
-            #pragma omp parallel for num_threads(4) if (size_t(dv) * all_jlen >= 32768)
+                #pragma omp parallel for num_threads(4) if (size_t(dv) * all_jlen >= 32768)
 #endif
-            for (int jb = 0; jb < n_j8; ++jb) {
-                const int jj = jb * 8;
-                const uint16_t * vr0 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 0) * nbv1);
-                const uint16_t * vr1 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 1) * nbv1);
-                const uint16_t * vr2 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 2) * nbv1);
-                const uint16_t * vr3 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 3) * nbv1);
-                const uint16_t * vr4 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 4) * nbv1);
-                const uint16_t * vr5 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 5) * nbv1);
-                const uint16_t * vr6 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 6) * nbv1);
-                const uint16_t * vr7 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 7) * nbv1);
-                for (int d0 = 0; d0 < dv; d0 += 8) {
-                    uint16x8_t r0 = vld1q_u16(vr0 + d0), r1 = vld1q_u16(vr1 + d0);
-                    uint16x8_t r2 = vld1q_u16(vr2 + d0), r3 = vld1q_u16(vr3 + d0);
-                    uint16x8_t r4 = vld1q_u16(vr4 + d0), r5 = vld1q_u16(vr5 + d0);
-                    uint16x8_t r6 = vld1q_u16(vr6 + d0), r7 = vld1q_u16(vr7 + d0);
-                    uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
-                    uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
-                    uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
-                    uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
-                    uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                    uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                    uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                    uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                    uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                    uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                    uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-                    uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-                    uint64x2_t c[8] = {
-                        vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
-                        vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
-                        vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
-                        vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
-                        vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
-                        vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
-                        vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
-                        vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
-                    };
-                    for (int k8 = 0; k8 < 8; ++k8) {
-                        vst1q_u16(vt_f16.data() + size_t(d0 + k8) * all_jlen + jj, vreinterpretq_u16_u64(c[k8]));
+                for (int jb = 0; jb < n_j8; ++jb) {
+                    const int jj = jb * 8;
+                    const uint16_t * vr0 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 0) * nbv1);
+                    const uint16_t * vr1 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 1) * nbv1);
+                    const uint16_t * vr2 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 2) * nbv1);
+                    const uint16_t * vr3 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 3) * nbv1);
+                    const uint16_t * vr4 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 4) * nbv1);
+                    const uint16_t * vr5 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 5) * nbv1);
+                    const uint16_t * vr6 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 6) * nbv1);
+                    const uint16_t * vr7 = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj + 7) * nbv1);
+                    for (int d0 = 0; d0 < dv; d0 += 8) {
+                        uint16x8_t r0 = vld1q_u16(vr0 + d0), r1 = vld1q_u16(vr1 + d0);
+                        uint16x8_t r2 = vld1q_u16(vr2 + d0), r3 = vld1q_u16(vr3 + d0);
+                        uint16x8_t r4 = vld1q_u16(vr4 + d0), r5 = vld1q_u16(vr5 + d0);
+                        uint16x8_t r6 = vld1q_u16(vr6 + d0), r7 = vld1q_u16(vr7 + d0);
+                        uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
+                        uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
+                        uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
+                        uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+                        uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                        uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                        uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                        uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                        uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                        uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                        uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                        uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                        uint64x2_t c[8] = {
+                            vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                            vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                            vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                            vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                            vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                            vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                            vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                            vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                        };
+                        for (int k8 = 0; k8 < 8; ++k8) {
+                            vst1q_u16(vt_f16.data() + size_t(d0 + k8) * all_jlen + jj, vreinterpretq_u16_u64(c[k8]));
+                        }
+                    }
+                }
+                for (int jj = n_j8 * 8; jj < all_jlen; ++jj) {
+                    const uint16_t * vj = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj) * nbv1);
+                    for (int d0 = 0; d0 < dv; ++d0) {
+                        vt_f16[size_t(d0) * all_jlen + jj] = vj[d0];
                     }
                 }
             }
-            for (int jj = n_j8 * 8; jj < all_jlen; ++jj) {
-                const uint16_t * vj = reinterpret_cast<const uint16_t *>(v_head + size_t(all_jlo + jj) * nbv1);
-                for (int d0 = 0; d0 < dv; ++d0) {
-                    vt_f16[size_t(d0) * all_jlen + jj] = vj[d0];
+            const uint16_t * k_all_ptr = k_contig
+                ? reinterpret_cast<const uint16_t *>(k_head + size_t(all_jlo) * nbk1)
+                : (k_tmp.data() + (batch_kv ? size_t(ik2) * k_head_elems : 0));
+            const uint16_t * vt_head_ptr = vt_f16.data() + (batch_kv ? size_t(iv2) * vt_head_elems : 0);
+
+            // Try fused freerknpu_flash_attn_f16 (packs K/Vt once, writes directly into dst).
+            if (all_jlen <= 4096 && (!mask || (nbm1 % sizeof(uint16_t)) == 0)) {
+                const bool direct_dst = (dst->nb[0] == sizeof(float)) &&
+                                        ((dst->nb[1] % sizeof(float)) == 0) &&
+                                        ((dst->nb[2] % sizeof(float)) == 0);
+                bool alloc_ok = true;
+                try {
+                    q_f16.resize(size_t(gh) * n_q * dk);
+                    if (!direct_dst) {
+                        o_f32.resize(size_t(gh) * n_q * dv);
+                    }
+                } catch (const std::bad_alloc &) {
+                    alloc_ok = false;
+                }
+                if (alloc_ok) {
+                    const uint32_t total_q = static_cast<uint32_t>(gh * n_q);
+#ifdef GGML_USE_OPENMP
+                    #pragma omp parallel for num_threads(4) if (size_t(total_q) * dk >= 32768)
+#endif
+                    for (uint32_t r = 0; r < total_q; ++r) {
+                        const int u = int(r) / n_q;
+                        const int qi = int(r) % n_q;
+                        const float * qs = reinterpret_cast<const float *>(
+                            static_cast<const char *>(q->data) + size_t(ha + u) * q->nb[2] + size_t(qi) * nbq1);
+                        uint16_t * qd = q_f16.data() + size_t(r) * dk;
+                        for (int d = 0; d < dk; d += 8) {
+                            float32x4_t v0 = vmulq_f32(vld1q_f32(qs + d + 0), vscale);
+                            float32x4_t v1 = vmulq_f32(vld1q_f32(qs + d + 4), vscale);
+                            vst1q_u16(qd + d, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(v0), vcvt_f16_f32(v1))));
+                        }
+                    }
+                    const uint16_t * mask_ptr = mask
+                        ? (reinterpret_cast<const uint16_t *>(mask->data) + all_jlo)
+                        : nullptr;
+                    const uint32_t mask_stride = mask ? static_cast<uint32_t>(nbm1 / sizeof(uint16_t)) : 0;
+                    const uint32_t out_h_stride = direct_dst ? static_cast<uint32_t>(dst->nb[1] / sizeof(float)) : 0u;
+                    const uint32_t out_q_stride = direct_dst ? static_cast<uint32_t>(dst->nb[2] / sizeof(float)) : 0u;
+                    float * out_ptr = direct_dst
+                        ? (reinterpret_cast<float *>(dst->data) + size_t(ha) * out_h_stride)
+                        : o_f32.data();
+                    const int fa_rc = freerknpu_flash_attn_f16(
+                        dev, 1u, static_cast<uint32_t>(gh), static_cast<uint32_t>(n_q),
+                        static_cast<uint32_t>(dk), static_cast<uint32_t>(dv),
+                        static_cast<uint32_t>(all_jlen), q_f16.data(), k_all_ptr,
+                        vt_head_ptr, mask_ptr, mask_stride, causal_base, logit_softcap,
+                        out_ptr, out_h_stride, out_q_stride);
+                    if (fa_rc == 0) {
+                        if (!direct_dst) {
+                            for (int u = 0; u < gh; ++u) {
+                                for (int qi = 0; qi < n_q; ++qi) {
+                                    std::memcpy(static_cast<char *>(dst->data) + size_t(qi) * dst->nb[2] +
+                                                size_t(ha + u) * dst->nb[1],
+                                                o_f32.data() + (size_t(u) * n_q + qi) * dv,
+                                                size_t(dv) * sizeof(float));
+                                }
+                            }
+                        }
+                        ha = hb;
+                        continue;
+                    }
                 }
             }
             std::vector<uint16_t> vt_slice;
@@ -1190,9 +1445,7 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                     }
                 }
 
-                const uint16_t * k_ptr = k_contig
-                    ? reinterpret_cast<const uint16_t *>(k_head + size_t(j_lo) * nbk1)
-                    : (k_tmp.data() + size_t(j_lo - all_jlo) * dk);
+                const uint16_t * k_ptr = k_all_ptr + size_t(j_lo - all_jlo) * dk;
 
                 if (freerknpu_matmul(dev, m_mat, static_cast<uint32_t>(j_len), static_cast<uint32_t>(dk),
                                      q_f16.data(), k_ptr, s_f32.data()) != 0) {
@@ -1287,12 +1540,12 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                     }
                 }
 
-                const uint16_t * vt_ptr = vt_f16.data();
+                const uint16_t * vt_ptr = vt_head_ptr;
                 if (j_len != all_jlen) {
                     const int j_off = j_lo - all_jlo;
                     for (int d0 = 0; d0 < dv; ++d0) {
                         std::memcpy(vt_slice.data() + size_t(d0) * j_len,
-                                    vt_f16.data() + size_t(d0) * all_jlen + j_off,
+                                    vt_head_ptr + size_t(d0) * all_jlen + j_off,
                                     size_t(j_len) * sizeof(uint16_t));
                     }
                     vt_ptr = vt_slice.data();
