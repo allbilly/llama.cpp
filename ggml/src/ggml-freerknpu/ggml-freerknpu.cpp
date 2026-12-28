@@ -109,7 +109,7 @@ struct freerknpu_ctx {
     std::vector<ggml_fp16_t> act_buf;
     std::vector<uint16_t> fa_q, fa_k, fa_p, fa_vt;
     std::vector<float> fa_s, fa_o, ffn_in_buf, moe_in_buf, moe_out_buf;
-    freerknpu_rope_cache rope;
+    std::vector<freerknpu_rope_cache> rope_caches;
 };
 
 // buffer_from_host_ptr also accepts writable memory. Only skip snapshots for a
@@ -3630,7 +3630,7 @@ static bool freerknpu_supports_rope(const ggml_tensor * op) {
         mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
     }
-    if (n_offs != 0 || n_dims <= 0 || n_dims > op->ne[0] || (n_dims & 1) != 0) {
+    if (n_offs < 0 || (n_offs & 1) != 0 || n_dims <= 0 || (n_dims & 1) != 0 || n_offs + n_dims > op->ne[0]) {
         return false;
     }
     if (op->src[2] && (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2]) ||
@@ -3714,40 +3714,46 @@ static void fill_mrope_cos_sin(
 }
 
 static void apply_rope_head_neon(
-        const float * sp, float * dp, int head_dim, int n_dims, bool is_normal,
+        const float * sp, float * dp, int head_dim, int n_dims, int n_offs, bool is_normal,
         const float * cos_t, const float * sin_t) {
+    if (dp != sp && n_offs > 0) {
+        std::memcpy(dp, sp, static_cast<size_t>(n_offs) * sizeof(float));
+    }
+    const float * sp_r = sp + n_offs;
+    float * dp_r = dp + n_offs;
     const int half = n_dims / 2;
     if (!is_normal) {
         int i = 0;
         for (; i + 4 <= half; i += 4) {
             float32x4_t c = vld1q_f32(cos_t + i), s = vld1q_f32(sin_t + i);
-            float32x4_t x0 = vld1q_f32(sp + i),   x1 = vld1q_f32(sp + half + i);
-            vst1q_f32(dp + i,        vfmsq_f32(vmulq_f32(x0, c), x1, s));
-            vst1q_f32(dp + half + i, vfmaq_f32(vmulq_f32(x1, c), x0, s));
+            float32x4_t x0 = vld1q_f32(sp_r + i),   x1 = vld1q_f32(sp_r + half + i);
+            vst1q_f32(dp_r + i,        vfmsq_f32(vmulq_f32(x0, c), x1, s));
+            vst1q_f32(dp_r + half + i, vfmaq_f32(vmulq_f32(x1, c), x0, s));
         }
         for (; i < half; ++i) {
-            const float x0 = sp[i], x1 = sp[half + i], c = cos_t[i], s = sin_t[i];
-            dp[i]        = x0 * c - x1 * s;
-            dp[half + i] = x0 * s + x1 * c;
+            const float x0 = sp_r[i], x1 = sp_r[half + i], c = cos_t[i], s = sin_t[i];
+            dp_r[i]        = x0 * c - x1 * s;
+            dp_r[half + i] = x0 * s + x1 * c;
         }
     } else {
         int i = 0;
         for (; i + 4 <= half; i += 4) {
             float32x4_t c = vld1q_f32(cos_t + i), s = vld1q_f32(sin_t + i);
-            float32x4x2_t x = vld2q_f32(sp + 2 * i);
+            float32x4x2_t x = vld2q_f32(sp_r + 2 * i);
             float32x4x2_t y;
             y.val[0] = vfmsq_f32(vmulq_f32(x.val[0], c), x.val[1], s);
             y.val[1] = vfmaq_f32(vmulq_f32(x.val[1], c), x.val[0], s);
-            vst2q_f32(dp + 2 * i, y);
+            vst2q_f32(dp_r + 2 * i, y);
         }
         for (; i < half; ++i) {
-            const float x0 = sp[2 * i], x1 = sp[2 * i + 1], c = cos_t[i], s = sin_t[i];
-            dp[2 * i]     = x0 * c - x1 * s;
-            dp[2 * i + 1] = x0 * s + x1 * c;
+            const float x0 = sp_r[2 * i], x1 = sp_r[2 * i + 1], c = cos_t[i], s = sin_t[i];
+            dp_r[2 * i]     = x0 * c - x1 * s;
+            dp_r[2 * i + 1] = x0 * s + x1 * c;
         }
     }
-    if (dp != sp && n_dims < head_dim) {
-        std::memcpy(dp + n_dims, sp + n_dims, static_cast<size_t>(head_dim - n_dims) * sizeof(float));
+    const int tail_off = n_offs + n_dims;
+    if (dp != sp && tail_off < head_dim) {
+        std::memcpy(dp + tail_off, sp + tail_off, static_cast<size_t>(head_dim - tail_off) * sizeof(float));
     }
 }
 
@@ -3760,6 +3766,7 @@ static ggml_status ggml_backend_freerknpu_compute_rope(freerknpu_ctx * ctx, ggml
     const int n_dims = ggml_get_op_params_i32(op, 1);
     const int mode = ggml_get_op_params_i32(op, 2);
     const int n_ctx_orig = ggml_get_op_params_i32(op, 4);
+    const int n_offs = ggml_get_op_params_i32(op, 15);
     const bool truncate = ggml_rope_get_truncate(op);
     float freq_base = 10000.0f, freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f;
     float beta_fast = 32.0f, beta_slow = 1.0f;
@@ -3794,29 +3801,41 @@ static ggml_status ggml_backend_freerknpu_compute_rope(freerknpu_ctx * ctx, ggml
         }
     }
 
-    auto & rc = ctx->rope;
-    const bool cache_valid =
-        rc.n_dims == n_dims && rc.freq_base == freq_base && rc.freq_scale == freq_scale &&
-        rc.ext_factor == ext_factor && rc.attn_factor == attn_factor &&
-        rc.beta_fast == beta_fast && rc.beta_slow == beta_slow &&
-        rc.n_ctx_orig == n_ctx_orig && rc.truncate == truncate &&
-        rc.ff_ptr == ff && (!ff || (rc.ff_snap.size() == size_t(half) &&
-                                    std::memcmp(rc.ff_snap.data(), ff, size_t(half) * sizeof(float)) == 0));
-    if (!cache_valid) {
-        rc.n_dims = n_dims;
-        rc.freq_base = freq_base;
-        rc.freq_scale = freq_scale;
-        rc.ext_factor = ext_factor;
-        rc.attn_factor = attn_factor;
-        rc.beta_fast = beta_fast;
-        rc.beta_slow = beta_slow;
-        rc.n_ctx_orig = n_ctx_orig;
-        rc.truncate = truncate;
-        rc.ff_ptr = ff;
-        rc.ff_snap.assign(ff ? ff : nullptr, ff ? ff + half : nullptr);
-        rc.cos_tab.clear();
-        rc.sin_tab.clear();
+    // Keep up to 8 RoPE caches so hybrid SWA/full-attention models do not thrash freq_base tables.
+    freerknpu_rope_cache * rc_ptr = nullptr;
+    for (auto & c : ctx->rope_caches) {
+        if (c.n_dims == n_dims && c.freq_base == freq_base && c.freq_scale == freq_scale &&
+            c.ext_factor == ext_factor && c.attn_factor == attn_factor &&
+            c.beta_fast == beta_fast && c.beta_slow == beta_slow &&
+            c.n_ctx_orig == n_ctx_orig && c.truncate == truncate &&
+            c.ff_ptr == ff && (!ff || (c.ff_snap.size() == size_t(half) &&
+                                       std::memcmp(c.ff_snap.data(), ff, size_t(half) * sizeof(float)) == 0))) {
+            rc_ptr = &c;
+            break;
+        }
     }
+    if (!rc_ptr) {
+        if (ctx->rope_caches.size() < 8) {
+            ctx->rope_caches.emplace_back();
+            rc_ptr = &ctx->rope_caches.back();
+        } else {
+            rc_ptr = &ctx->rope_caches.front();
+            rc_ptr->cos_tab.clear();
+            rc_ptr->sin_tab.clear();
+        }
+        rc_ptr->n_dims = n_dims;
+        rc_ptr->freq_base = freq_base;
+        rc_ptr->freq_scale = freq_scale;
+        rc_ptr->ext_factor = ext_factor;
+        rc_ptr->attn_factor = attn_factor;
+        rc_ptr->beta_fast = beta_fast;
+        rc_ptr->beta_slow = beta_slow;
+        rc_ptr->n_ctx_orig = n_ctx_orig;
+        rc_ptr->truncate = truncate;
+        rc_ptr->ff_ptr = ff;
+        rc_ptr->ff_snap.assign(ff ? ff : nullptr, ff ? ff + half : nullptr);
+    }
+    auto & rc = *rc_ptr;
     // During decode, use cached positions or compute just the missing position.
     if (n_tok > 1 && (!is_mrope || uniform_mrope) && max_p >= 0 && max_p < 131072) {
         const int old_pos = static_cast<int>(rc.cos_tab.size() / size_t(half));
@@ -3837,32 +3856,43 @@ static ggml_status ggml_backend_freerknpu_compute_rope(freerknpu_ctx * ctx, ggml
     auto run_worker = [&](int tid, int n_w) {
         const int64_t t0 = total_tok * tid / n_w;
         const int64_t t1 = total_tok * (tid + 1) / n_w;
+        alignas(16) float cos_s[256], sin_s[256];
         std::vector<float> cos_l, sin_l;
+        auto get_tmp = [&](float * & c_out, float * & s_out) {
+            if (half <= 256) {
+                c_out = cos_s;
+                s_out = sin_s;
+            } else {
+                cos_l.resize(size_t(half));
+                sin_l.resize(size_t(half));
+                c_out = cos_l.data();
+                s_out = sin_l.data();
+            }
+        };
         for (int64_t tb = t0; tb < t1; ++tb) {
             const int i2 = static_cast<int>(tb % n_tok);
             const int i3 = static_cast<int>(tb / n_tok);
             const float * cp = nullptr;
             const float * sp = nullptr;
             if (is_mrope && !uniform_mrope) {
-                cos_l.resize(size_t(half));
-                sin_l.resize(size_t(half));
+                float * cl, * sl;
+                get_tmp(cl, sl);
                 fill_mrope_cos_sin(n_dims, is_imrope, sections, freq_base, freq_scale, ext_factor, attn_factor,
                                    corr_dims, ff, pos[i2], pos[i2 + n_tok], pos[i2 + 2 * n_tok], pos[i2 + 3 * n_tok],
-                                   cos_l.data(), sin_l.data());
-                cp = cos_l.data();
-                sp = sin_l.data();
+                                   cl, sl);
+                cp = cl;
+                sp = sl;
             } else {
                 const int32_t pv = pos[i2];
                 if (pv >= 0 && size_t(pv + 1) * half <= rc.cos_tab.size()) {
                     cp = rc.cos_tab.data() + size_t(pv) * half;
                     sp = rc.sin_tab.data() + size_t(pv) * half;
                 } else {
-                    cos_l.resize(size_t(half));
-                    sin_l.resize(size_t(half));
-                    fill_rope_cos_sin(n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims, ff, pv,
-                                      cos_l.data(), sin_l.data());
-                    cp = cos_l.data();
-                    sp = sin_l.data();
+                    float * cl, * sl;
+                    get_tmp(cl, sl);
+                    fill_rope_cos_sin(n_dims, freq_base, freq_scale, ext_factor, attn_factor, corr_dims, ff, pv, cl, sl);
+                    cp = cl;
+                    sp = sl;
                 }
             }
             const char * s_tok = static_cast<const char *>(src0->data) + i3 * src0->nb[3] + i2 * src0->nb[2];
@@ -3871,7 +3901,7 @@ static ggml_status ggml_backend_freerknpu_compute_rope(freerknpu_ctx * ctx, ggml
                 apply_rope_head_neon(
                     reinterpret_cast<const float *>(s_tok + h * src0->nb[1]),
                     reinterpret_cast<float *>(d_tok + h * op->nb[1]),
-                    head_dim, n_dims, is_normal, cp, sp);
+                    head_dim, n_dims, n_offs, is_normal, cp, sp);
             }
         }
     };
