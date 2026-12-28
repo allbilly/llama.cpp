@@ -3910,13 +3910,6 @@ static bool freerknpu_supports_mul_mat_id(const ggml_tensor * op) {
         return false;
     }
     const int64_t k = w->ne[0], n = w->ne[1], n_tokens = ids->ne[1];
-    // Keep single/tiny-token MoE decode on CPU; offload prefill batches to NPU.
-    if (n_tokens < 4) {
-        const char * force = std::getenv("FREERKNPU_FORCE_MATMUL");
-        if (!force || std::strcmp(force, "1") != 0) {
-            return false;
-        }
-    }
     if (k < 1 || n < 1 || k > UINT32_MAX || n > UINT32_MAX || k % ggml_blck_size(w->type) != 0) {
         return false;
     }
@@ -4017,6 +4010,44 @@ static ggml_status ggml_backend_freerknpu_compute_moe_ffn_glu(
     const ggml_tensor * a = op_g->src[1], * ids = op_g->src[2];
     const uint32_t k_in = static_cast<uint32_t>(wg->ne[0]), n_out = static_cast<uint32_t>(wd->ne[1]);
     const int64_t n_as = wg->ne[2], n_ids = ids->ne[0], n_tokens = ids->ne[1], na1 = a->ne[1];
+
+    // Fast path for single-token MoE decode: batch all active experts into 2 NPU submits.
+    if (n_tokens == 1 && na1 == 1 && n_ids >= 2 && n_ids <= 32) {
+        const freerknpu_weight * pwg[32];
+        const freerknpu_weight * pwu[32];
+        const freerknpu_weight * pwd[32];
+        float * outs[32];
+        uint32_t cnt = 0;
+        for (int64_t slot = 0; slot < n_ids; ++slot) {
+            const int32_t e = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(ids->data) + slot * ids->nb[0]);
+            char * dst_r = static_cast<char *>(op_d->data) + slot * op_d->nb[1];
+            if (e < 0) {
+                std::memset(dst_r, 0, size_t(n_out) * sizeof(float));
+                continue;
+            }
+            if (e >= n_as) {
+                return GGML_STATUS_FAILED;
+            }
+            pwg[cnt] = get_or_prepare_i8_expert(wg, e);
+            pwu[cnt] = get_or_prepare_i8_expert(wu, e);
+            pwd[cnt] = get_or_prepare_i8_expert(wd, e);
+            if (!pwg[cnt] || !pwu[cnt] || !pwd[cnt]) {
+                return GGML_STATUS_FAILED;
+            }
+            outs[cnt] = reinterpret_cast<float *>(dst_r);
+            ++cnt;
+        }
+        if (cnt > 0) {
+            const int rc = freerknpu_moe_ffn_glu_i8(
+                dev, cnt, static_cast<const float *>(a->data), pwg, pwu, pwd, glu_op, outs);
+            if (rc != 0) {
+                GGML_LOG_ERROR("FreeRKNPU: batched moe ffn glu failed (%d)\n", rc);
+                return GGML_STATUS_FAILED;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
 
     std::vector<std::vector<std::pair<int64_t, int64_t>>> exp_rows(static_cast<size_t>(n_as));
     for (int64_t t = 0; t < n_tokens; ++t) {
