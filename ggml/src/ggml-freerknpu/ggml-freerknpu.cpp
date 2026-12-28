@@ -1296,8 +1296,14 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
             all_jlo = n_kv;
             all_jhi = -1;
             const char * m0 = static_cast<const char *>(mask->data);
-            int causal_hi0 = -1;
-            bool pure_causal = true;
+            int lo0 = n_kv, causal_hi0 = -1;
+            if (n_q > 0) {
+                find_mask_range_1(reinterpret_cast<const uint16_t *>(m0), n_kv, lo0, causal_hi0);
+            }
+            int pure_causal = (lo0 == 0 && causal_hi0 >= 0) ? 1 : 0;
+#ifdef GGML_USE_OPENMP
+            #pragma omp parallel for num_threads(4) reduction(min:all_jlo) reduction(max:all_jhi) reduction(&:pure_causal) if (size_t(n_q) * n_kv >= 32768)
+#endif
             for (int qi = 0; qi < n_q; ++qi) {
                 const uint16_t * mu = reinterpret_cast<const uint16_t *>(m0 + size_t(qi) * nbm1);
                 int lo, hi;
@@ -1309,12 +1315,9 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                     all_jhi = hi;
                 }
                 if (pure_causal) {
-                    if (qi == 0) {
-                        causal_hi0 = hi;
-                    }
                     const int exp_hi = std::min(n_kv - 1, causal_hi0 + qi);
                     if (lo != 0 || hi < 0 || hi != exp_hi) {
-                        pure_causal = false;
+                        pure_causal = 0;
                     } else {
                         uint16x8_t o0 = vdupq_n_u16(0), o1 = vdupq_n_u16(0);
                         int c = 0;
@@ -1332,7 +1335,7 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                             acc |= mu[c];
                         }
                         if (acc != 0) {
-                            pure_causal = false;
+                            pure_causal = 0;
                         }
                     }
                 }
@@ -1352,6 +1355,44 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         bool npu_ok = (all_jlen >= 384);
         const bool k_contig = (nbk1 == size_t(dk) * sizeof(uint16_t));
         const int n_kv_h = n_h / rk2;
+        const bool direct_dst = (dst->nb[0] == sizeof(float)) &&
+                                ((dst->nb[1] % sizeof(float)) == 0) &&
+                                ((dst->nb[2] % sizeof(float)) == 0);
+        if (npu_ok && direct_dst && (rk2 == rv2) && (n_h % rk2 == 0) && (all_jlen <= 4096) &&
+            (!mask || (nbm1 % sizeof(uint16_t)) == 0) &&
+            (q->nb[0] == sizeof(float)) && ((nbq1 % sizeof(float)) == 0) && ((q->nb[2] % sizeof(float)) == 0) &&
+            (k->nb[0] == sizeof(uint16_t)) && ((nbk1 % sizeof(uint16_t)) == 0) && ((k->nb[2] % sizeof(uint16_t)) == 0) &&
+            (v->nb[0] == sizeof(uint16_t)) && ((nbv1 % sizeof(uint16_t)) == 0) && ((v->nb[2] % sizeof(uint16_t)) == 0)) {
+            const uint32_t q_h_stride = static_cast<uint32_t>(q->nb[2] / sizeof(float));
+            const uint32_t q_q_stride = static_cast<uint32_t>(nbq1 / sizeof(float));
+            const uint32_t k_h_stride = static_cast<uint32_t>(k->nb[2] / sizeof(uint16_t));
+            const uint32_t k_tok_stride = static_cast<uint32_t>(nbk1 / sizeof(uint16_t));
+            const uint32_t v_h_stride = static_cast<uint32_t>(v->nb[2] / sizeof(uint16_t));
+            const uint32_t v_tok_stride = static_cast<uint32_t>(nbv1 / sizeof(uint16_t));
+            if (q_h_stride && q_q_stride && k_tok_stride && v_tok_stride &&
+                (n_kv_h == 1 || (k_h_stride && v_h_stride))) {
+                const uint16_t * k_ptr = reinterpret_cast<const uint16_t *>(
+                    static_cast<const char *>(k->data) + size_t(all_jlo) * nbk1);
+                const uint16_t * v_ptr = reinterpret_cast<const uint16_t *>(
+                    static_cast<const char *>(v->data) + size_t(all_jlo) * nbv1);
+                const uint16_t * mask_ptr = mask
+                    ? (reinterpret_cast<const uint16_t *>(mask->data) + all_jlo)
+                    : nullptr;
+                const uint32_t mask_stride = mask ? static_cast<uint32_t>(nbm1 / sizeof(uint16_t)) : 0;
+                const uint32_t out_h_stride = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
+                const uint32_t out_q_stride = static_cast<uint32_t>(dst->nb[2] / sizeof(float));
+                const int fa_rc = freerknpu_flash_attn_strided(
+                    dev, static_cast<uint32_t>(n_kv_h), static_cast<uint32_t>(rk2),
+                    static_cast<uint32_t>(n_q), static_cast<uint32_t>(dk), static_cast<uint32_t>(dv),
+                    static_cast<uint32_t>(all_jlen), reinterpret_cast<const float *>(q->data),
+                    q_h_stride, q_q_stride, scale, k_ptr, k_h_stride, k_tok_stride,
+                    v_ptr, v_h_stride, v_tok_stride, mask_ptr, mask_stride, causal_base, logit_softcap,
+                    reinterpret_cast<float *>(dst->data), out_h_stride, out_q_stride);
+                if (fa_rc == 0) {
+                    return GGML_STATUS_SUCCESS;
+                }
+            }
+        }
         const bool batch_kv = npu_ok && (n_kv_h > 1) && (rk2 == rv2) && (n_h % rk2 == 0) &&
                               (all_jlen <= 4096) && (!mask || (nbm1 % sizeof(uint16_t)) == 0);
         const size_t k_head_elems = size_t(all_jlen) * dk;
