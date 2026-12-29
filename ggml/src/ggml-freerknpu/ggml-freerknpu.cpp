@@ -213,6 +213,13 @@ struct freerknpu_ctx {
     std::vector<char> cat_save_buf;
     std::vector<freerknpu_rope_cache> rope_caches;
     freerknpu_last_use last_use;
+    struct {
+        const void * ptr = nullptr;
+        int n_q = 0, n_kv = 0;
+        size_t nbm1 = 0;
+        int all_jlo = 0, all_jhi = -1;
+        int32_t causal_base = -1;
+    } fa_mask;
 };
 
 // buffer_from_host_ptr also accepts writable memory. Only skip snapshots for a
@@ -1531,59 +1538,70 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         const float32x4_t vcut = vdupq_n_f32(-88.0f);
         const float32x4_t vzero = vdupq_n_f32(0.0f);
 
-        // Compute active key range and detect pure zero-bias causal mask once per layer.
+        // Compute active key range and detect pure zero-bias causal mask once per graph.
         int all_jlo = 0, all_jhi = n_kv - 1;
         int32_t causal_base = -1;
         if (mask) {
-            all_jlo = n_kv;
-            all_jhi = -1;
-            const char * m0 = static_cast<const char *>(mask->data);
-            int lo0 = n_kv, causal_hi0 = -1;
-            if (n_q > 0) {
-                find_mask_range_1(reinterpret_cast<const uint16_t *>(m0), n_kv, lo0, causal_hi0);
-            }
-            int pure_causal = (lo0 == 0 && causal_hi0 >= 0) ? 1 : 0;
+            const bool mask_leaf = (mask->op == GGML_OP_NONE) || !(mask->flags & GGML_TENSOR_FLAG_COMPUTE);
+            if (mask_leaf && ctx->fa_mask.ptr == mask->data && ctx->fa_mask.n_q == n_q &&
+                ctx->fa_mask.n_kv == n_kv && ctx->fa_mask.nbm1 == nbm1) {
+                all_jlo = ctx->fa_mask.all_jlo;
+                all_jhi = ctx->fa_mask.all_jhi;
+                causal_base = ctx->fa_mask.causal_base;
+            } else {
+                all_jlo = n_kv;
+                all_jhi = -1;
+                const char * m0 = static_cast<const char *>(mask->data);
+                int lo0 = n_kv, causal_hi0 = -1;
+                if (n_q > 0) {
+                    find_mask_range_1(reinterpret_cast<const uint16_t *>(m0), n_kv, lo0, causal_hi0);
+                }
+                int pure_causal = (lo0 == 0 && causal_hi0 >= 0) ? 1 : 0;
 #ifdef GGML_USE_OPENMP
-            #pragma omp parallel for num_threads(4) reduction(min:all_jlo) reduction(max:all_jhi) reduction(&:pure_causal) if (size_t(n_q) * n_kv >= 32768)
+                #pragma omp parallel for num_threads(4) reduction(min:all_jlo) reduction(max:all_jhi) reduction(&:pure_causal) if (size_t(n_q) * n_kv >= 32768)
 #endif
-            for (int qi = 0; qi < n_q; ++qi) {
-                const uint16_t * mu = reinterpret_cast<const uint16_t *>(m0 + size_t(qi) * nbm1);
-                int lo, hi;
-                find_mask_range_1(mu, n_kv, lo, hi);
-                if (lo < all_jlo) {
-                    all_jlo = lo;
-                }
-                if (hi > all_jhi) {
-                    all_jhi = hi;
-                }
-                if (pure_causal) {
-                    const int exp_hi = std::min(n_kv - 1, causal_hi0 + qi);
-                    if (lo != 0 || hi < 0 || hi != exp_hi) {
-                        pure_causal = 0;
-                    } else {
-                        uint16x8_t o0 = vdupq_n_u16(0), o1 = vdupq_n_u16(0);
-                        int c = 0;
-                        const int lim = hi + 1;
-                        for (; c + 16 <= lim; c += 16) {
-                            o0 = vorrq_u16(o0, vld1q_u16(mu + c));
-                            o1 = vorrq_u16(o1, vld1q_u16(mu + c + 8));
-                        }
-                        o0 = vorrq_u16(o0, o1);
-                        for (; c + 8 <= lim; c += 8) {
-                            o0 = vorrq_u16(o0, vld1q_u16(mu + c));
-                        }
-                        uint16_t acc = vmaxvq_u16(o0);
-                        for (; c < lim; ++c) {
-                            acc |= mu[c];
-                        }
-                        if (acc != 0) {
+                for (int qi = 0; qi < n_q; ++qi) {
+                    const uint16_t * mu = reinterpret_cast<const uint16_t *>(m0 + size_t(qi) * nbm1);
+                    int lo, hi;
+                    find_mask_range_1(mu, n_kv, lo, hi);
+                    if (lo < all_jlo) {
+                        all_jlo = lo;
+                    }
+                    if (hi > all_jhi) {
+                        all_jhi = hi;
+                    }
+                    if (pure_causal) {
+                        const int exp_hi = std::min(n_kv - 1, causal_hi0 + qi);
+                        if (lo != 0 || hi < 0 || hi != exp_hi) {
                             pure_causal = 0;
+                        } else {
+                            uint16x8_t o0 = vdupq_n_u16(0), o1 = vdupq_n_u16(0);
+                            int c = 0;
+                            const int lim = hi + 1;
+                            for (; c + 16 <= lim; c += 16) {
+                                o0 = vorrq_u16(o0, vld1q_u16(mu + c));
+                                o1 = vorrq_u16(o1, vld1q_u16(mu + c + 8));
+                            }
+                            o0 = vorrq_u16(o0, o1);
+                            for (; c + 8 <= lim; c += 8) {
+                                o0 = vorrq_u16(o0, vld1q_u16(mu + c));
+                            }
+                            uint16_t acc = vmaxvq_u16(o0);
+                            for (; c < lim; ++c) {
+                                acc |= mu[c];
+                            }
+                            if (acc != 0) {
+                                pure_causal = 0;
+                            }
                         }
                     }
                 }
-            }
-            if (pure_causal && all_jlo == 0 && causal_hi0 >= 0) {
-                causal_base = causal_hi0;
+                if (pure_causal && all_jlo == 0 && causal_hi0 >= 0) {
+                    causal_base = causal_hi0;
+                }
+                if (mask_leaf) {
+                    ctx->fa_mask = { mask->data, n_q, n_kv, nbm1, all_jlo, all_jhi, causal_base };
+                }
             }
         }
         const int all_jlen = all_jhi >= all_jlo ? (all_jhi - all_jlo + 1) : 0;
@@ -1600,7 +1618,7 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
         const bool direct_dst = (dst->nb[0] == sizeof(float)) &&
                                 ((dst->nb[1] % sizeof(float)) == 0) &&
                                 ((dst->nb[2] % sizeof(float)) == 0);
-        // Strided per-KV-head scans thrash TLB when many KV heads are interleaved per token (e.g. MLA n_kv=40).
+        // Strided per-KV-head scans thrash cache when many KV heads are interleaved per token (e.g. MLA n_kv=40).
         if (npu_ok && direct_dst && (n_kv_h <= 8 || k_contig) && (rk2 == rv2) && (n_h % rk2 == 0) && (all_jlen <= 4096) &&
             (!mask || (nbm1 % sizeof(uint16_t)) == 0) &&
             (q->nb[0] == sizeof(float)) && ((nbq1 % sizeof(float)) == 0) && ((q->nb[2] % sizeof(float)) == 0) &&
@@ -1653,87 +1671,85 @@ static ggml_status ggml_backend_freerknpu_compute_flash_attn(freerknpu_ctx * ctx
                 npu_ok = false;
             }
             if (npu_ok) {
-                const int n_j8 = all_jlen / 8;
+                // Tile 64 tokens per block and keep head + 8-row d-band outer to avoid 4KB TLB/L1D thrashing.
+                const int n_blk64 = (all_jlen + 63) / 64;
 #ifdef GGML_USE_OPENMP
                 #pragma omp parallel for num_threads(4) if (size_t(n_kv_h) * dv * all_jlen >= 32768)
 #endif
-                for (int jb = 0; jb < n_j8; ++jb) {
-                    const int jj = jb * 8;
+                for (int b64 = 0; b64 < n_blk64; ++b64) {
+                    const int jj0 = b64 * 64;
+                    const int jj1 = std::min(all_jlen, jj0 + 64);
                     if (!k_batch_contig) {
-                        for (int j8 = 0; j8 < 8; ++j8) {
-                            const char * k_tok = static_cast<const char *>(k->data) + size_t(all_jlo + jj + j8) * nbk1;
-                            for (int ik = 0; ik < n_kv_h; ++ik) {
-                                std::memcpy(k_tmp.data() + size_t(ik) * k_head_elems + size_t(jj + j8) * dk,
-                                            k_tok + size_t(ik) * k->nb[2], size_t(dk) * sizeof(uint16_t));
+                        for (int ik = 0; ik < n_kv_h; ++ik) {
+                            const size_t k_hoff = size_t(ik) * k->nb[2];
+                            uint16_t * kd = k_tmp.data() + size_t(ik) * k_head_elems + size_t(jj0) * dk;
+                            for (int jj = jj0; jj < jj1; ++jj, kd += dk) {
+                                std::memcpy(kd,
+                                            static_cast<const char *>(k->data) + size_t(all_jlo + jj) * nbk1 + k_hoff,
+                                            size_t(dk) * sizeof(uint16_t));
                             }
                         }
                     }
-                    const char * v_t0 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 0) * nbv1;
-                    const char * v_t1 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 1) * nbv1;
-                    const char * v_t2 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 2) * nbv1;
-                    const char * v_t3 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 3) * nbv1;
-                    const char * v_t4 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 4) * nbv1;
-                    const char * v_t5 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 5) * nbv1;
-                    const char * v_t6 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 6) * nbv1;
-                    const char * v_t7 = static_cast<const char *>(v->data) + size_t(all_jlo + jj + 7) * nbv1;
+                    const int jj1_8 = jj0 + ((jj1 - jj0) & ~7);
                     for (int iv = 0; iv < n_kv_h; ++iv) {
                         const size_t h_off = size_t(iv) * v->nb[2];
-                        const uint16_t * vr0 = reinterpret_cast<const uint16_t *>(v_t0 + h_off);
-                        const uint16_t * vr1 = reinterpret_cast<const uint16_t *>(v_t1 + h_off);
-                        const uint16_t * vr2 = reinterpret_cast<const uint16_t *>(v_t2 + h_off);
-                        const uint16_t * vr3 = reinterpret_cast<const uint16_t *>(v_t3 + h_off);
-                        const uint16_t * vr4 = reinterpret_cast<const uint16_t *>(v_t4 + h_off);
-                        const uint16_t * vr5 = reinterpret_cast<const uint16_t *>(v_t5 + h_off);
-                        const uint16_t * vr6 = reinterpret_cast<const uint16_t *>(v_t6 + h_off);
-                        const uint16_t * vr7 = reinterpret_cast<const uint16_t *>(v_t7 + h_off);
                         uint16_t * vt_dst = vt_f16.data() + size_t(iv) * vt_head_elems;
-                        for (int d0 = 0; d0 < dv; d0 += 8) {
-                            uint16x8_t r0 = vld1q_u16(vr0 + d0), r1 = vld1q_u16(vr1 + d0);
-                            uint16x8_t r2 = vld1q_u16(vr2 + d0), r3 = vld1q_u16(vr3 + d0);
-                            uint16x8_t r4 = vld1q_u16(vr4 + d0), r5 = vld1q_u16(vr5 + d0);
-                            uint16x8_t r6 = vld1q_u16(vr6 + d0), r7 = vld1q_u16(vr7 + d0);
-                            uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
-                            uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
-                            uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
-                            uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
-                            uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                            uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-                            uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                            uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-                            uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                            uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-                            uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-                            uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-                            uint64x2_t c[8] = {
-                                vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
-                                vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
-                                vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
-                                vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
-                                vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
-                                vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
-                                vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
-                                vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
-                            };
-                            for (int k8 = 0; k8 < 8; ++k8) {
-                                vst1q_u16(vt_dst + size_t(d0 + k8) * all_jlen + jj, vreinterpretq_u16_u64(c[k8]));
+                        int d0 = 0;
+                        for (; d0 + 8 <= dv; d0 += 8) {
+                            for (int jj = jj0; jj < jj1_8; jj += 8) {
+                                const char * v_base = static_cast<const char *>(v->data) + size_t(all_jlo + jj) * nbv1 + h_off;
+                                const uint16_t * vr0 = reinterpret_cast<const uint16_t *>(v_base + 0 * nbv1) + d0;
+                                const uint16_t * vr1 = reinterpret_cast<const uint16_t *>(v_base + 1 * nbv1) + d0;
+                                const uint16_t * vr2 = reinterpret_cast<const uint16_t *>(v_base + 2 * nbv1) + d0;
+                                const uint16_t * vr3 = reinterpret_cast<const uint16_t *>(v_base + 3 * nbv1) + d0;
+                                const uint16_t * vr4 = reinterpret_cast<const uint16_t *>(v_base + 4 * nbv1) + d0;
+                                const uint16_t * vr5 = reinterpret_cast<const uint16_t *>(v_base + 5 * nbv1) + d0;
+                                const uint16_t * vr6 = reinterpret_cast<const uint16_t *>(v_base + 6 * nbv1) + d0;
+                                const uint16_t * vr7 = reinterpret_cast<const uint16_t *>(v_base + 7 * nbv1) + d0;
+                                uint16x8_t r0 = vld1q_u16(vr0), r1 = vld1q_u16(vr1);
+                                uint16x8_t r2 = vld1q_u16(vr2), r3 = vld1q_u16(vr3);
+                                uint16x8_t r4 = vld1q_u16(vr4), r5 = vld1q_u16(vr5);
+                                uint16x8_t r6 = vld1q_u16(vr6), r7 = vld1q_u16(vr7);
+                                uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
+                                uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
+                                uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
+                                uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+                                uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                                uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+                                uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                                uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+                                uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                                uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+                                uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                                uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+                                uint64x2_t c[8] = {
+                                    vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                                    vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                                    vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                                    vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                                    vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4)),
+                                    vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5)),
+                                    vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6)),
+                                    vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7)),
+                                };
+                                for (int k8 = 0; k8 < 8; ++k8) {
+                                    vst1q_u16(vt_dst + size_t(d0 + k8) * all_jlen + jj, vreinterpretq_u16_u64(c[k8]));
+                                }
+                            }
+                            for (int jj = jj1_8; jj < jj1; ++jj) {
+                                const uint16_t * vj = reinterpret_cast<const uint16_t *>(
+                                    static_cast<const char *>(v->data) + size_t(all_jlo + jj) * nbv1 + h_off);
+                                for (int k8 = 0; k8 < 8; ++k8) {
+                                    vt_dst[size_t(d0 + k8) * all_jlen + jj] = vj[d0 + k8];
+                                }
                             }
                         }
-                    }
-                }
-                for (int jj = n_j8 * 8; jj < all_jlen; ++jj) {
-                    if (!k_batch_contig) {
-                        const char * k_tok = static_cast<const char *>(k->data) + size_t(all_jlo + jj) * nbk1;
-                        for (int ik = 0; ik < n_kv_h; ++ik) {
-                            std::memcpy(k_tmp.data() + size_t(ik) * k_head_elems + size_t(jj) * dk,
-                                        k_tok + size_t(ik) * k->nb[2], size_t(dk) * sizeof(uint16_t));
-                        }
-                    }
-                    const char * v_tok = static_cast<const char *>(v->data) + size_t(all_jlo + jj) * nbv1;
-                    for (int iv = 0; iv < n_kv_h; ++iv) {
-                        const uint16_t * vj = reinterpret_cast<const uint16_t *>(v_tok + size_t(iv) * v->nb[2]);
-                        uint16_t * vt_dst = vt_f16.data() + size_t(iv) * vt_head_elems;
-                        for (int d0 = 0; d0 < dv; ++d0) {
-                            vt_dst[size_t(d0) * all_jlen + jj] = vj[d0];
+                        for (; d0 < dv; ++d0) {
+                            for (int jj = jj0; jj < jj1; ++jj) {
+                                const uint16_t * vj = reinterpret_cast<const uint16_t *>(
+                                    static_cast<const char *>(v->data) + size_t(all_jlo + jj) * nbv1 + h_off);
+                                vt_dst[size_t(d0) * all_jlen + jj] = vj[d0];
+                            }
                         }
                     }
                 }
@@ -3646,6 +3662,49 @@ static bool freerknpu_supports_scale(const ggml_tensor * op) {
            ggml_are_same_shape(op->src[0], op);
 }
 
+static ggml_status ggml_backend_freerknpu_compute_scale_add(
+        const ggml_tensor * a, float s, const ggml_tensor * b, ggml_tensor * dst) {
+    const int64_t ne0 = a->ne[0], ne1 = a->ne[1], ne2 = a->ne[2], ne3 = a->ne[3];
+    const int64_t nb10 = b->ne[0], nb11 = b->ne[1], nb12 = b->ne[2], nb13 = b->ne[3];
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int nw = (n_rows * ne0 >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+    const float32x4_t vs = vdupq_n_f32(s);
+#ifdef GGML_USE_OPENMP
+    #pragma omp parallel for num_threads(nw) schedule(static) if (nw > 1)
+#endif
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+        const float * pa = reinterpret_cast<const float *>(
+            static_cast<const char *>(a->data) + i1 * a->nb[1] + i2 * a->nb[2] + i3 * a->nb[3]);
+        const float * pb = reinterpret_cast<const float *>(
+            static_cast<const char *>(b->data) + (i1 % nb11) * b->nb[1] +
+            (i2 % nb12) * b->nb[2] + (i3 % nb13) * b->nb[3]);
+        float * pd = reinterpret_cast<float *>(
+            static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+        int64_t i = 0;
+        if (nb10 == 1) {
+            const float bv = pb[0];
+            const float32x4_t vb = vdupq_n_f32(bv);
+            for (; i + 8 <= ne0; i += 8) {
+                vst1q_f32(pd + i,     vfmaq_f32(vb, vld1q_f32(pa + i),     vs));
+                vst1q_f32(pd + i + 4, vfmaq_f32(vb, vld1q_f32(pa + i + 4), vs));
+            }
+            for (; i < ne0; ++i) {
+                pd[i] = pa[i] * s + bv;
+            }
+        } else {
+            for (; i + 8 <= ne0; i += 8) {
+                vst1q_f32(pd + i,     vfmaq_f32(vld1q_f32(pb + i),     vld1q_f32(pa + i),     vs));
+                vst1q_f32(pd + i + 4, vfmaq_f32(vld1q_f32(pb + i + 4), vld1q_f32(pa + i + 4), vs));
+            }
+            for (; i < ne0; ++i) {
+                pd[i] = pa[i] * s + pb[i];
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static ggml_status ggml_backend_freerknpu_compute_scale(ggml_tensor * dst) {
     const ggml_tensor * src = dst->src[0];
     float s = 1.0f, b = 0.0f;
@@ -4980,6 +5039,24 @@ static ggml_status ggml_backend_freerknpu_compute_concat(ggml_tensor * dst) {
     }
     if (dim == 0) {
         const size_t x1_off = size_t(s0->ne[0]) * sizeof(float);
+        if (s0->nb[0] == sizeof(float) && s1->nb[0] == sizeof(float)) {
+            const int64_t n_rows = ne1 * ne2 * ne3;
+            const size_t b0 = size_t(s0->ne[0]) * sizeof(float);
+            const size_t b1 = size_t(s1->ne[0]) * sizeof(float);
+            const int nw = (n_rows * dst->ne[0] >= 32768) ? std::min<int>(4, static_cast<int>(n_rows)) : 1;
+#ifdef GGML_USE_OPENMP
+            #pragma omp parallel for num_threads(nw) schedule(static) if (nw > 1)
+#endif
+            for (int64_t r = 0; r < n_rows; ++r) {
+                const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+                char * dp = static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+                const char * p0 = static_cast<const char *>(s0->data) + i1 * s0->nb[1] + i2 * s0->nb[2] + i3 * s0->nb[3];
+                const char * p1 = static_cast<const char *>(s1->data) + i1 * s1->nb[1] + i2 * s1->nb[2] + i3 * s1->nb[3];
+                std::memcpy(dp, p0, b0);
+                std::memcpy(dp + x1_off, p1, b1);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
         for (int64_t i3 = 0; i3 < ne3; ++i3) {
             for (int64_t i2 = 0; i2 < ne2; ++i2) {
                 char * dp = static_cast<char *>(dst->data) + i2 * dst->nb[2] + i3 * dst->nb[3];
@@ -6770,11 +6847,13 @@ static bool is_deferrable_post_op(const ggml_tensor * t) {
 
 static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<freerknpu_ctx *>(backend->context);
+    ctx->fa_mask.ptr = nullptr;
     auto & lu = ctx->last_use;
     lu.build(graph);
     auto used_after = [&](int after, const ggml_tensor * t) {
         return lu.used_after(t, after);
     };
+    std::unordered_map<int, const ggml_tensor *> deferred_cont_sr;
     static const bool prof_on = []() {
         const char * e = std::getenv("FREERKNPU_PROFILE");
         return e && std::strcmp(e, "1") == 0;
@@ -6800,6 +6879,209 @@ static ggml_status ggml_backend_freerknpu_graph_compute(ggml_backend_t backend, 
         }
         auto t0 = prof_on ? clk::now() : clk::time_point{};
 #if defined(__aarch64__) && defined(__ARM_NEON)
+        // Execute deferred CONT + SET_ROWS (3D strided F32 view directly into F16 KV cache).
+        if (op->op == GGML_OP_SET_ROWS && !deferred_cont_sr.empty()) {
+            auto it_dc = deferred_cont_sr.find(i);
+            if (it_dc != deferred_cont_sr.end()) {
+                const ggml_tensor * src3d = it_dc->second;
+                const ggml_tensor * idxs = op->src[1];
+                const int64_t d0 = src3d->ne[0], nh = src3d->ne[1], nt = src3d->ne[2];
+                const bool idx_i64 = idxs->type == GGML_TYPE_I64;
+                const int nw = (nt * nh * d0 >= 32768) ? std::min<int>(4, static_cast<int>(nt)) : 1;
+#ifdef GGML_USE_OPENMP
+                #pragma omp parallel for num_threads(nw) schedule(static) if (nw > 1)
+#endif
+                for (int64_t t = 0; t < nt; ++t) {
+                    const char * ip = static_cast<const char *>(idxs->data) + t * idxs->nb[0];
+                    const int64_t row_dst = idx_i64 ? *reinterpret_cast<const int64_t *>(ip)
+                                                    : static_cast<int64_t>(*reinterpret_cast<const int32_t *>(ip));
+                    uint16_t * dh = reinterpret_cast<uint16_t *>(
+                        static_cast<char *>(op->data) + row_dst * op->nb[1]);
+                    const char * st = static_cast<const char *>(src3d->data) + t * src3d->nb[2];
+                    for (int64_t h = 0; h < nh; ++h) {
+                        const float * s = reinterpret_cast<const float *>(st + h * src3d->nb[1]);
+                        uint16_t * d = dh + h * d0;
+                        int64_t j = 0;
+                        for (; j + 8 <= d0; j += 8) {
+                            float16x4_t lo = vcvt_f16_f32(vld1q_f32(s + j));
+                            float16x4_t hi = vcvt_f16_f32(vld1q_f32(s + j + 4));
+                            vst1q_u16(d + j, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+                        }
+                        for (; j < d0; ++j) {
+                            d[j] = ggml_fp32_to_fp16(s[j]);
+                        }
+                    }
+                }
+                rec_op("CONT_SET_ROWS", t0);
+                continue;
+            }
+        }
+        // Defer CONT(3D strided F32 view) when its sole compute consumer is a nearby F16 SET_ROWS (e.g. MLA V).
+        if (op->op == GGML_OP_CONT && op->type == GGML_TYPE_F32 && op->src[0] &&
+            op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+            op->ne[3] == 1 && op->src[0]->ne[3] == 1 &&
+            op->src[0]->ne[0] == op->ne[0] && op->src[0]->ne[1] == op->ne[1] && op->src[0]->ne[2] == op->ne[2]) {
+            const auto * sl = lu.find(op);
+            const int j_sr = sl ? sl->comp_last : -1;
+            if (j_sr > i && j_sr - i <= 24 && j_sr < graph->n_nodes) {
+                const ggml_tensor * op_sr = graph->nodes[j_sr];
+                if (op_sr->op == GGML_OP_SET_ROWS && freerknpu_supports_set_rows(op_sr) &&
+                    op_sr->type == GGML_TYPE_F16 && op_sr->ne[2] == 1 && op_sr->ne[3] == 1 &&
+                    op_sr->src[0] && op_sr->src[0]->view_src == op && op_sr->src[0]->view_offs == 0 &&
+                    op_sr->src[0]->ne[0] == op->ne[0] * op->ne[1] && op_sr->src[0]->ne[1] == op->ne[2] &&
+                    op_sr->src[0]->ne[2] == 1 && op_sr->src[0]->ne[3] == 1 &&
+                    op_sr->src[0]->nb[1] == op->nb[2]) {
+                    const ggml_tensor * base_src = op->src[0]->view_src ? op->src[0]->view_src : op->src[0];
+                    bool safe = !ranges_overlap(op_sr->data, ggml_nbytes(op_sr), base_src->data, ggml_nbytes(base_src));
+                    for (int k = i + 1; k < j_sr && safe; ++k) {
+                        const ggml_tensor * mid = graph->nodes[k];
+                        if (is_view_or_empty(mid)) {
+                            continue;
+                        }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (mid->src[s] == op || (mid->src[s] && mid->src[s]->view_src == op)) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (safe && ranges_overlap(mid->data, ggml_nbytes(mid), base_src->data, ggml_nbytes(base_src))) {
+                            safe = false;
+                        }
+                    }
+                    if (safe) {
+                        deferred_cont_sr[j_sr] = op->src[0];
+                        continue;
+                    }
+                }
+            }
+        }
+        // Fuse REPEAT + CONCAT(dim=0) + (VIEW) + SET_ROWS directly into F16 KV cache (e.g. MLA K).
+        if (op->op == GGML_OP_REPEAT && op->type == GGML_TYPE_F32 && op->src[0] &&
+            op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+            i + 2 < graph->n_nodes) {
+            const ggml_tensor * op1 = graph->nodes[i + 1];
+            if (op1->op == GGML_OP_CONCAT && (op1->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                op1->type == GGML_TYPE_F32 && op1->ne[3] == 1 &&
+                op1->src[1] == op && op1->src[0] && op1->src[0]->type == GGML_TYPE_F32 &&
+                op1->src[0]->nb[0] == sizeof(float) && !used_after(i + 1, op)) {
+                int32_t cdim = 0;
+                std::memcpy(&cdim, op1->op_params, sizeof(cdim));
+                int j_sr = i + 2;
+                while (j_sr < graph->n_nodes && is_view_or_empty(graph->nodes[j_sr])) {
+                    ++j_sr;
+                }
+                if (cdim == 0 && j_sr < graph->n_nodes) {
+                    ggml_tensor * op_sr = graph->nodes[j_sr];
+                    const ggml_tensor * s0 = op1->src[0];
+                    const ggml_tensor * kpe = op->src[0];
+                    if (op_sr->op == GGML_OP_SET_ROWS && freerknpu_supports_set_rows(op_sr) &&
+                        op_sr->type == GGML_TYPE_F16 && op_sr->ne[2] == 1 && op_sr->ne[3] == 1 &&
+                        !lu.comp_used_after(op1, j_sr) &&
+                        op_sr->src[0] && op_sr->src[0]->view_src == op1 && op_sr->src[0]->view_offs == 0 &&
+                        op_sr->src[0]->ne[0] == op1->ne[0] * op1->ne[1] && op_sr->src[0]->ne[1] == op1->ne[2] &&
+                        op_sr->src[0]->ne[2] == 1 && op_sr->src[0]->ne[3] == 1 &&
+                        op_sr->src[0]->nb[1] == op1->nb[2] &&
+                        kpe->ne[0] == op->ne[0] && (op->ne[1] % kpe->ne[1] == 0) && kpe->ne[2] == op->ne[2] &&
+                        kpe->ne[3] == 1) {
+                        const ggml_tensor * b0 = s0->view_src ? s0->view_src : s0;
+                        const ggml_tensor * b1 = kpe->view_src ? kpe->view_src : kpe;
+                        if (!ranges_overlap(op_sr->data, ggml_nbytes(op_sr), b0->data, ggml_nbytes(b0)) &&
+                            !ranges_overlap(op_sr->data, ggml_nbytes(op_sr), b1->data, ggml_nbytes(b1))) {
+                            const ggml_tensor * idxs = op_sr->src[1];
+                            const int64_t d0 = s0->ne[0], d1 = kpe->ne[0], d_tot = d0 + d1;
+                            const int64_t nh = op1->ne[1], nt = op1->ne[2], kpe_nh = kpe->ne[1];
+                            const bool idx_i64 = idxs->type == GGML_TYPE_I64;
+                            const int nw = (nt * nh * d_tot >= 32768) ? std::min<int>(4, static_cast<int>(nt)) : 1;
+#ifdef GGML_USE_OPENMP
+                            #pragma omp parallel for num_threads(nw) schedule(static) if (nw > 1)
+#endif
+                            for (int64_t t = 0; t < nt; ++t) {
+                                const char * ip = static_cast<const char *>(idxs->data) + t * idxs->nb[0];
+                                const int64_t row_dst = idx_i64 ? *reinterpret_cast<const int64_t *>(ip)
+                                                                : static_cast<int64_t>(*reinterpret_cast<const int32_t *>(ip));
+                                uint16_t * dh = reinterpret_cast<uint16_t *>(
+                                    static_cast<char *>(op_sr->data) + row_dst * op_sr->nb[1]);
+                                const char * s0_t = static_cast<const char *>(s0->data) + t * s0->nb[2];
+                                const char * kp_t = static_cast<const char *>(kpe->data) + t * kpe->nb[2];
+                                // Pre-convert shared k_pe once per token when kpe_nh == 1.
+                                uint16_t kp_f16_buf[256];
+                                const bool cache_kp = (kpe_nh == 1 && d1 <= 256);
+                                if (cache_kp) {
+                                    const float * kp = reinterpret_cast<const float *>(kp_t);
+                                    int64_t j = 0;
+                                    for (; j + 8 <= d1; j += 8) {
+                                        float16x4_t lo = vcvt_f16_f32(vld1q_f32(kp + j));
+                                        float16x4_t hi = vcvt_f16_f32(vld1q_f32(kp + j + 4));
+                                        vst1q_u16(kp_f16_buf + j, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+                                    }
+                                    for (; j < d1; ++j) {
+                                        kp_f16_buf[j] = ggml_fp32_to_fp16(kp[j]);
+                                    }
+                                }
+                                for (int64_t h = 0; h < nh; ++h) {
+                                    const float * ps0 = reinterpret_cast<const float *>(s0_t + h * s0->nb[1]);
+                                    uint16_t * d = dh + h * d_tot;
+                                    int64_t j = 0;
+                                    for (; j + 8 <= d0; j += 8) {
+                                        float16x4_t lo = vcvt_f16_f32(vld1q_f32(ps0 + j));
+                                        float16x4_t hi = vcvt_f16_f32(vld1q_f32(ps0 + j + 4));
+                                        vst1q_u16(d + j, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+                                    }
+                                    for (; j < d0; ++j) {
+                                        d[j] = ggml_fp32_to_fp16(ps0[j]);
+                                    }
+                                    if (cache_kp) {
+                                        std::memcpy(d + d0, kp_f16_buf, size_t(d1) * sizeof(uint16_t));
+                                    } else {
+                                        const float * kp = reinterpret_cast<const float *>(kp_t + (h % kpe_nh) * kpe->nb[1]);
+                                        int64_t k = 0;
+                                        for (; k + 8 <= d1; k += 8) {
+                                            float16x4_t lo = vcvt_f16_f32(vld1q_f32(kp + k));
+                                            float16x4_t hi = vcvt_f16_f32(vld1q_f32(kp + k + 4));
+                                            vst1q_u16(d + d0 + k, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+                                        }
+                                        for (; k < d1; ++k) {
+                                            d[d0 + k] = ggml_fp32_to_fp16(kp[k]);
+                                        }
+                                    }
+                                }
+                            }
+                            rec_op("REP_CAT_SR", t0);
+                            i = j_sr;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Fuse SCALE(a, s, 0) + ADD(scaled, b) into a single pass (e.g. residual scaling in MiniCPM3/Gemma).
+        if (op->op == GGML_OP_SCALE && freerknpu_supports_scale(op) && i + 1 < graph->n_nodes) {
+            ggml_tensor * op1 = graph->nodes[i + 1];
+            if (op1->op == GGML_OP_ADD && (op1->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                freerknpu_supports_bin_f32(op1) &&
+                (op1->src[0] == op || op1->src[1] == op) && !used_after(i + 1, op)) {
+                float s = 1.0f, b_off = 0.0f;
+                std::memcpy(&s, reinterpret_cast<const float *>(op->op_params) + 0, sizeof(float));
+                std::memcpy(&b_off, reinterpret_cast<const float *>(op->op_params) + 1, sizeof(float));
+                const ggml_tensor * a_in = op->src[0];
+                const ggml_tensor * b_in = (op1->src[0] == op) ? op1->src[1] : op1->src[0];
+                const bool a_ok = !ranges_overlap(op1->data, ggml_nbytes(op1), a_in->data, ggml_nbytes(a_in)) ||
+                                  (op1->data == a_in->data && op1->nb[1] == a_in->nb[1] &&
+                                   op1->nb[2] == a_in->nb[2] && op1->nb[3] == a_in->nb[3]);
+                const bool b_ok = !ranges_overlap(op1->data, ggml_nbytes(op1), b_in->data, ggml_nbytes(b_in)) ||
+                                  (op1->data == b_in->data && op1->nb[1] == b_in->nb[1] &&
+                                   op1->nb[2] == b_in->nb[2] && op1->nb[3] == b_in->nb[3]);
+                if (b_off == 0.0f && ggml_are_same_shape(a_in, op1) && ggml_can_repeat(b_in, a_in) && a_ok && b_ok) {
+                    const ggml_status status = ggml_backend_freerknpu_compute_scale_add(a_in, s, b_in, op1);
+                    if (status != GGML_STATUS_SUCCESS) {
+                        return status;
+                    }
+                    rec_op("SCALE_ADD", t0);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         // Fuse single-row GET_ROWS + CPY (e.g. recurrent state gather+move; no-op when self-copy).
         if (op->op == GGML_OP_GET_ROWS) {
             int j_cpy = i + 1;
@@ -7558,7 +7840,7 @@ static void ggml_backend_freerknpu_device_get_props(ggml_backend_dev_t dev, ggml
 static ggml_backend_t ggml_backend_freerknpu_device_init_backend(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x36, 0x33, 0xe3, 0x97, 0x4d, 0x23, 0x48, 0x20, 0x81, 0x6e, 0x6b, 0xec, 0x86, 0xa2, 0x70, 0x50 };
     auto device = acquire_device();
-    auto * ctx = device ? new (std::nothrow) freerknpu_ctx { std::move(device), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} } : nullptr;
+    auto * ctx = device ? new (std::nothrow) freerknpu_ctx { std::move(device), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} } : nullptr;
     if (!ctx) {
         return nullptr;
     }
