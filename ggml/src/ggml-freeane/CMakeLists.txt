@@ -9,5 +9,5 @@ else()
     find_package(freeane CONFIG REQUIRED)
 endif()
 
-ggml_add_backend_library(ggml-freeane ggml-freeane.cpp)
+ggml_add_backend_library(ggml-freeane ggml-freeane.cpp ggml-freeane-tuning.cpp)
 target_link_libraries(ggml-freeane PRIVATE freeane::freeane)

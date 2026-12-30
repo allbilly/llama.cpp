@@ -1,4 +1,5 @@
 #include "ggml-freeane.h"
+#include "ggml-freeane-tuning.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -93,7 +94,8 @@ struct freeane_buf_ctx {
 // Decode only. ANE computes the prefix, host workers compute disjoint
 // output rows directly from the original contiguous F16 weights.
 struct split_decode {
-    static constexpr int n_workers = 3;
+    static constexpr int n_workers = ggml_freeane_tuning::SPLIT_WORKERS;
+    static_assert(n_workers + 1 == ggml_freeane_tuning::SPLIT_THREADS, "split thread count mismatch");
     struct seg {
         const uint16_t * w;
         int end;
@@ -112,13 +114,7 @@ struct split_decode {
     const float * x = nullptr;
     float * y = nullptr;
     static int host_rows(int m, int n, int k) {
-        if (m != 1 || (k != 576 && k != 1536) || n < 512) return 0;
-        const char * mode = std::getenv("LLAMA_FREEANE_SPLIT");
-        if (!mode || std::strcmp(mode, "auto")) return 0;
-        // Small projections finish faster on CPU than ANE launch latency.
-        if (int64_t(n) * k <= 1000000) return n;
-        if (n > 16384) return (n - 16384) & ~31;
-        return int(int64_t(n) * 75 / 100 / 32 * 32);
+        return ggml_freeane_tuning::split_host_rows(m, n, k);
     }
 
     const uint16_t * row_ptr(int i) const {
@@ -142,7 +138,8 @@ struct split_decode {
                 const uint16_t * r1 = row_ptr(i + 1);
                 float32x4_t a0 = vdupq_n_f32(0), b0 = a0, c0 = a0, d0 = a0;
                 float32x4_t a1 = a0, b1 = a0, c1 = a0, d1 = a0;
-                for (int j = 0; j < k; j += 16) {
+                int j = 0;
+                for (; j + 16 <= k; j += 16) {
                     const float32x4_t x0 = vld1q_f32(x + j);
                     const float32x4_t x1 = vld1q_f32(x + j + 4);
                     const float32x4_t x2 = vld1q_f32(x + j + 8);
@@ -160,8 +157,12 @@ struct split_decode {
                     c1 = vfmaq_f32(c1, vcvt_f32_f16(vget_low_f16(hi1)), x2);
                     d1 = vfmaq_f32(d1, vcvt_high_f32_f16(hi1), x3);
                 }
-                const float v0 = vaddvq_f32(vaddq_f32(vaddq_f32(a0, b0), vaddq_f32(c0, d0)));
-                const float v1 = vaddvq_f32(vaddq_f32(vaddq_f32(a1, b1), vaddq_f32(c1, d1)));
+                float v0 = vaddvq_f32(vaddq_f32(vaddq_f32(a0, b0), vaddq_f32(c0, d0)));
+                float v1 = vaddvq_f32(vaddq_f32(vaddq_f32(a1, b1), vaddq_f32(c1, d1)));
+                for (; j < k; ++j) {
+                    v0 += ggml_fp16_to_fp32(r0[j]) * x[j];
+                    v1 += ggml_fp16_to_fp32(r1[j]) * x[j];
+                }
                 y[i] = v0;
                 y[i + 1] = v1;
                 if (!std::isfinite(v0) || !std::isfinite(v1)) invalid.store(true, std::memory_order_relaxed);
@@ -169,7 +170,8 @@ struct split_decode {
             for (; i < end; ++i) {
                 const uint16_t * row = row_ptr(i);
                 float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
-                for (int j = 0; j < k; j += 16) {
+                int j = 0;
+                for (; j + 16 <= k; j += 16) {
                     const auto lo = vreinterpretq_f16_u16(vld1q_u16(row + j));
                     const auto hi = vreinterpretq_f16_u16(vld1q_u16(row + j + 8));
                     a = vfmaq_f32(a, vcvt_f32_f16(vget_low_f16(lo)), vld1q_f32(x + j));
@@ -177,8 +179,12 @@ struct split_decode {
                     c = vfmaq_f32(c, vcvt_f32_f16(vget_low_f16(hi)), vld1q_f32(x + j + 8));
                     d = vfmaq_f32(d, vcvt_high_f32_f16(hi), vld1q_f32(x + j + 12));
                 }
-                y[i] = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
-                if (!std::isfinite(y[i])) invalid.store(true, std::memory_order_relaxed);
+                float v = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+                for (; j < k; ++j) {
+                    v += ggml_fp16_to_fp32(row[j]) * x[j];
+                }
+                y[i] = v;
+                if (!std::isfinite(v)) invalid.store(true, std::memory_order_relaxed);
             }
         }
     }
@@ -820,6 +826,38 @@ static const char * ggml_backend_freeane_reg_get_name(ggml_backend_reg_t) {
     return "FreeANE";
 }
 
+static void ggml_backend_freeane_tuning_set_split_override(int host_rows) {
+    ggml_freeane_tuning::split_set_override(host_rows);
+}
+
+static void ggml_backend_freeane_tuning_clear_split_override(void) {
+    ggml_freeane_tuning::split_clear_override();
+}
+
+static const char * ggml_backend_freeane_tuning_device_token(ggml_backend_dev_t) {
+    return ggml_freeane_tuning::split_device_token();
+}
+
+static int ggml_backend_freeane_tuning_split_threads(void) {
+    return ggml_freeane_tuning::split_threads();
+}
+
+static void * ggml_backend_freeane_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (std::strcmp(name, "ggml_backend_freeane_tuning_set_split_override") == 0) {
+        return (void *) ggml_backend_freeane_tuning_set_split_override;
+    }
+    if (std::strcmp(name, "ggml_backend_freeane_tuning_clear_split_override") == 0) {
+        return (void *) ggml_backend_freeane_tuning_clear_split_override;
+    }
+    if (std::strcmp(name, "ggml_backend_freeane_tuning_device_token") == 0) {
+        return (void *) ggml_backend_freeane_tuning_device_token;
+    }
+    if (std::strcmp(name, "ggml_backend_freeane_tuning_split_threads") == 0) {
+        return (void *) ggml_backend_freeane_tuning_split_threads;
+    }
+    return nullptr;
+}
+
 static size_t ggml_backend_freeane_reg_get_device_count(ggml_backend_reg_t) {
     static const size_t count = acquire_device() ? 1 : 0;
     return count;
@@ -833,7 +871,7 @@ static ggml_backend_reg g_ggml_backend_freeane_reg = {
         /* .get_name         = */ ggml_backend_freeane_reg_get_name,
         /* .get_device_count = */ ggml_backend_freeane_reg_get_device_count,
         /* .get_device       = */ ggml_backend_freeane_reg_get_device,
-        /* .get_proc_address = */ nullptr,
+        /* .get_proc_address = */ ggml_backend_freeane_get_proc_address,
     },
     nullptr,
 };

@@ -56,38 +56,55 @@ perf_cell build_perf_cell(ggml_backend_t          backend,
     return cell;
 }
 
-double time_cell_median(ggml_backend_t backend, const perf_cell & cell, int reps) {
+timing_stat time_cell_stats(ggml_backend_t backend, const perf_cell & cell, int reps) {
+    timing_stat stat;
     if (cell.gf == nullptr) {
-        return -1.0;
+        return stat;
     }
 
-    ggml_backend_graph_compute(backend, cell.gf);  // warmup (compiles the pipeline for this config)
+    if (ggml_backend_graph_compute(backend, cell.gf) != GGML_STATUS_SUCCESS) {  // warmup
+        fprintf(stderr, "error: backend failed to compute tuning cell\n");
+        return stat;
+    }
     ggml_backend_synchronize(backend);
 
     std::vector<double> samples;
     samples.reserve(reps);
     for (int r = 0; r < reps; ++r) {
         const int64_t t0 = ggml_time_us();
-        ggml_backend_graph_compute(backend, cell.gf);
+        if (ggml_backend_graph_compute(backend, cell.gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "error: backend failed to compute tuning cell\n");
+            stat.median = -1.0;
+            return stat;
+        }
         ggml_backend_synchronize(backend);
         samples.push_back((double) (ggml_time_us() - t0));
     }
-    std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
+    std::sort(samples.begin(), samples.end());
+    const double median = samples[samples.size() / 2] / cell.n_runs;
+    const double p25    = samples[samples.size() / 4] / cell.n_runs;
+    const double p75    = samples[(samples.size() * 3) / 4] / cell.n_runs;
+    stat.median     = median;
+    stat.rel_spread = median > 0.0 ? (p75 - p25) / median : 0.0;
 
-    return samples[samples.size() / 2] / cell.n_runs;
+    return stat;
 }
 
-static double measure_one(ggml_backend_t             backend,
-                          const perf_cell &          cell,
-                          int                        reps,
-                          const set_candidate_fn &   set_cand,
-                          const clear_candidate_fn & clear_cand,
-                          int                        cand) {
+double time_cell_median(ggml_backend_t backend, const perf_cell & cell, int reps) {
+    return time_cell_stats(backend, cell, reps).median;
+}
+
+static timing_stat measure_one(ggml_backend_t             backend,
+                               const perf_cell &          cell,
+                               int                        reps,
+                               const set_candidate_fn &   set_cand,
+                               const clear_candidate_fn & clear_cand,
+                               int                        cand) {
     set_cand(cand);
-    const double t = time_cell_median(backend, cell, reps);
+    const timing_stat stat = time_cell_stats(backend, cell, reps);
     clear_cand();
 
-    return t;
+    return stat;
 }
 
 // waits for the anchor to come back within eps of anchor_ref, with exponential backoff.
@@ -111,7 +128,7 @@ static double cool_until_steady(ggml_backend_t             backend,
         std::this_thread::sleep_for(std::chrono::seconds(this_wait));
         total_wait += this_wait;
 
-        const double a = measure_one(backend, cell, reps, set_cand, clear_cand, baseline_cand);
+        const double a = measure_one(backend, cell, reps, set_cand, clear_cand, baseline_cand).median;
         if (a <= 0.0) {
             continue;
         }
@@ -143,6 +160,7 @@ cell_result measure_cell(ggml_backend_t             backend,
                          const char *               cell_label) {
     cell_result res;
     res.t.assign(order.size(), 0.0);
+    res.spread.assign(order.size(), 0.0);
 
     double anchor_ref = 0.0;
 
@@ -163,13 +181,15 @@ cell_result measure_cell(ggml_backend_t             backend,
     int retries_left = cool.max_retry;
 
     for (size_t i = 0; i < order.size(); ++i) {
-        res.t[order[i]] = measure_one(backend, cell, reps, set_cand, clear_cand, order[i]);
+        const timing_stat m = measure_one(backend, cell, reps, set_cand, clear_cand, order[i]);
+        res.t[order[i]]      = m.median;
+        res.spread[order[i]] = m.rel_spread;
 
         if (i % 4 != 0) {
             continue;
         }
 
-        const double a = measure_one(backend, cell, reps, set_cand, clear_cand, baseline_cand);
+        const double a = measure_one(backend, cell, reps, set_cand, clear_cand, baseline_cand).median;
         if (a <= 0.0) {
             continue;
         }
@@ -226,7 +246,9 @@ cell_result measure_cell(ggml_backend_t             backend,
 
         fprintf(stderr, "# REDO candidates %zu..%zu %s\n", dirty_from, i, cell_label);
         for (size_t j = dirty_from; j <= i; ++j) {
-            res.t[order[j]] = measure_one(backend, cell, reps, set_cand, clear_cand, order[j]);
+            const timing_stat m = measure_one(backend, cell, reps, set_cand, clear_cand, order[j]);
+            res.t[order[j]]      = m.median;
+            res.spread[order[j]] = m.rel_spread;
         }
     }
 

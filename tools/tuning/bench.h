@@ -25,6 +25,12 @@ perf_cell build_perf_cell(ggml_backend_t          backend,
                           const init_tensors_fn & init,
                           const op_flops_fn &     flops);
 
+struct timing_stat {
+    double median     = -1.0;
+    double rel_spread = 0.0;  // (p75 - p25) / median
+};
+
+timing_stat time_cell_stats(ggml_backend_t backend, const perf_cell & cell, int reps);
 double time_cell_median(ggml_backend_t backend, const perf_cell & cell, int reps);
 
 struct cooldown_opts {
@@ -40,6 +46,7 @@ using clear_candidate_fn = std::function<void()>;
 
 struct cell_result {
     std::vector<double> t;
+    std::vector<double> spread;
     bool                trusted    = true;
     double              anchor_min = 0.0;
     double              anchor_max = 0.0;
