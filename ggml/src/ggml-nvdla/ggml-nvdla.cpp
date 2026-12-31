@@ -13,10 +13,11 @@
 
 struct ggml_nvdla_weight_key {
     const void * ptr;
+    const void * buffer; /* owning ggml buffer; distinguishes reused addresses */
     int          N;
     int          K;
     bool operator==(const ggml_nvdla_weight_key & o) const {
-        return ptr == o.ptr && N == o.N && K == o.K;
+        return ptr == o.ptr && buffer == o.buffer && N == o.N && K == o.K;
     }
 };
 
@@ -24,6 +25,7 @@ struct ggml_nvdla_weight_key_hash {
     size_t operator()(const ggml_nvdla_weight_key & k) const {
         size_t h = std::hash<const void *>{}(k.ptr);
         h ^= std::hash<int>{}(k.N) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<const void *>{}(k.buffer) + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= std::hash<int>{}(k.K) + 0x9e3779b9u + (h << 6) + (h >> 2);
         return h;
     }
@@ -142,7 +144,7 @@ static const void * get_or_pack_weights_f16(ggml_backend_nvdla_context * nctx,
                                             const ggml_tensor * src0) {
     const int K = (int)src0->ne[0];
     const int N = (int)src0->ne[1];
-    const ggml_nvdla_weight_key key{ src0->data, N, K };
+    const ggml_nvdla_weight_key key{ src0->data, src0->buffer, N, K };
     std::lock_guard<std::mutex> lock(nctx->cache_mtx);
     auto it = nctx->packed_weight_cache.find(key);
     if (it != nctx->packed_weight_cache.end()) {
@@ -152,6 +154,11 @@ static const void * get_or_pack_weights_f16(ggml_backend_nvdla_context * nctx,
     std::vector<uint8_t> packed(bytes);
     if (freenvdla_pack_weights_f16(nctx->ctx, (const uint16_t *)src0->data, N, K, packed.data()) != 0) {
         return nullptr;
+    }
+    if (nctx->packed_weight_cache.size() >= 256) {
+        /* Bounded cache: drop all packed weights rather than growing
+         * without limit in guest RAM. Re-packing is cheap. */
+        nctx->packed_weight_cache.clear();
     }
     auto res = nctx->packed_weight_cache.emplace(key, std::move(packed));
     return res.first->second.data();
@@ -321,7 +328,12 @@ static bool ggml_backend_nvdla_device_supports_op(ggml_backend_dev_t dev, const 
 
     const char * env_m = std::getenv("FREENVDLA_MIN_M");
     int min_m = env_m ? std::atoi(env_m) : 1;
-    return src1->ne[1] >= min_m;
+    if (src1->ne[1] < min_m) return false;
+    /* The runtime is the source of truth for tile/bank/register limits.
+     * supports_op must not accept shapes freenvdla_matmul_f16 would reject.
+     * Precision note: F32 activations are rounded to F16, tile outputs are
+     * F16, and partial K tiles are accumulated in F32 on the host. */
+    return freenvdla_can_matmul_f16(nullptr, (int)src1->ne[1], (int)src0->ne[1], (int)src0->ne[0]);
 }
 
 static bool ggml_backend_nvdla_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
