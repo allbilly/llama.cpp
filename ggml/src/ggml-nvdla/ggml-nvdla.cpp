@@ -4,6 +4,8 @@
 
 #include <freenvdla.h>
 
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,10 +16,13 @@
 struct ggml_nvdla_weight_key {
     const void * ptr;
     const void * buffer; /* owning ggml buffer; distinguishes reused addresses */
+    uint64_t     fingerprint; /* FNV-1a over the weight bytes: catches in-place
+                             * modifications that pointer/buffer identity cannot. */
     int          N;
     int          K;
     bool operator==(const ggml_nvdla_weight_key & o) const {
-        return ptr == o.ptr && buffer == o.buffer && N == o.N && K == o.K;
+        return ptr == o.ptr && buffer == o.buffer &&
+               fingerprint == o.fingerprint && N == o.N && K == o.K;
     }
 };
 
@@ -27,9 +32,20 @@ struct ggml_nvdla_weight_key_hash {
         h ^= std::hash<int>{}(k.N) + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= std::hash<const void *>{}(k.buffer) + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= std::hash<int>{}(k.K) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(k.fingerprint) + 0x9e3779b9u + (h << 6) + (h >> 2);
         return h;
     }
 };
+
+static uint64_t ggml_nvdla_fingerprint(const void * data, size_t bytes) {
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    uint64_t h = 14695981037713456155ull;
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 
 struct ggml_backend_nvdla_context {
     freenvdla_ctx_t * ctx = nullptr;
@@ -38,6 +54,8 @@ struct ggml_backend_nvdla_context {
                                * clear must not invalidate a packed-weight
                                * pointer while freenvdla_matmul_f16 reads it. */
     std::unordered_map<ggml_nvdla_weight_key, std::vector<uint8_t>, ggml_nvdla_weight_key_hash> packed_weight_cache;
+    size_t           packed_cache_bytes = 0;
+    size_t           packed_cache_budget = 64ull * 1024ull * 1024ull; /* FREENVDLA_PACKED_CACHE_MIB */
 
     ~ggml_backend_nvdla_context() {
         if (ctx) {
@@ -146,7 +164,11 @@ static const void * get_or_pack_weights_f16(ggml_backend_nvdla_context * nctx,
                                             const ggml_tensor * src0) {
     const int K = (int)src0->ne[0];
     const int N = (int)src0->ne[1];
-    const ggml_nvdla_weight_key key{ src0->data, src0->buffer, N, K };
+    /* Fingerprint the current bytes so in-place weight edits (same pointer
+     * and buffer) cannot hit a stale packed entry. */
+    const uint64_t fp = ggml_nvdla_fingerprint(src0->data,
+                                              (size_t)N * (size_t)K * sizeof(uint16_t));
+    const ggml_nvdla_weight_key key{ src0->data, src0->buffer, fp, N, K };
     std::lock_guard<std::mutex> lock(nctx->cache_mtx);
     auto it = nctx->packed_weight_cache.find(key);
     if (it != nctx->packed_weight_cache.end()) {
@@ -157,12 +179,20 @@ static const void * get_or_pack_weights_f16(ggml_backend_nvdla_context * nctx,
     if (freenvdla_pack_weights_f16(nctx->ctx, (const uint16_t *)src0->data, N, K, packed.data()) != 0) {
         return nullptr;
     }
-    if (nctx->packed_weight_cache.size() >= 256) {
-        /* Bounded cache: drop all packed weights rather than growing
-         * without limit in guest RAM. Re-packing is cheap. */
-        nctx->packed_weight_cache.clear();
+    /* Byte-budgeted cache: evict oldest entries incrementally instead of
+     * clearing everything, so a single oversized entry still fits. */
+    if (const char * env = std::getenv("FREENVDLA_PACKED_CACHE_MIB")) {
+        int mib = std::atoi(env);
+        if (mib > 0) nctx->packed_cache_budget = (size_t)mib * 1024ull * 1024ull;
+    }
+    while (nctx->packed_cache_bytes + bytes > nctx->packed_cache_budget &&
+           !nctx->packed_weight_cache.empty()) {
+        auto victim = nctx->packed_weight_cache.begin();
+        nctx->packed_cache_bytes -= victim->second.size();
+        nctx->packed_weight_cache.erase(victim);
     }
     auto res = nctx->packed_weight_cache.emplace(key, std::move(packed));
+    nctx->packed_cache_bytes += res.first->second.size();
     return res.first->second.data();
 }
 
@@ -266,8 +296,10 @@ static const char * ggml_backend_nvdla_device_get_description(ggml_backend_dev_t
 
 static void ggml_backend_nvdla_device_get_memory(ggml_backend_dev_t dev, size_t * free_mem, size_t * total_mem) {
     GGML_UNUSED(dev);
-    *free_mem  = 512ull * 1024ull * 1024ull;
-    *total_mem = 512ull * 1024ull * 1024ull;
+    /* VP extmem window is 0x40000000 bytes (1 GiB); exact free space needs
+     * a runtime INFO query, which this device-level callback cannot do. */
+    *free_mem  = 1024ull * 1024ull * 1024ull;
+    *total_mem = 1024ull * 1024ull * 1024ull;
 }
 
 static enum ggml_backend_dev_type ggml_backend_nvdla_device_get_type(ggml_backend_dev_t dev) {
@@ -328,7 +360,9 @@ static bool ggml_backend_nvdla_device_supports_op(ggml_backend_dev_t dev, const 
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[0] != src0->ne[0] ||
-        src1->ne[1] <= 0 || src1->ne[1] > 8192) return false;
+        src1->ne[1] <= 0 || src1->ne[1] > 8192 ||
+        src0->ne[0] > INT_MAX || src0->ne[1] > INT_MAX ||
+        src1->ne[0] > INT_MAX || src1->ne[1] > INT_MAX) return false;
 
     const char * env_m = std::getenv("FREENVDLA_MIN_M");
     int min_m = env_m ? std::atoi(env_m) : 1;
