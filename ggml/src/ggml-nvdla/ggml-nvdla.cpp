@@ -324,7 +324,8 @@ static bool ggml_backend_nvdla_device_supports_op(ggml_backend_dev_t dev, const 
     if (op->type   != GGML_TYPE_F32) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
-    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[1] <= 0 || src1->ne[1] > 8192) return false;
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[0] != src0->ne[0] ||
+        src1->ne[1] <= 0 || src1->ne[1] > 8192) return false;
 
     const char * env_m = std::getenv("FREENVDLA_MIN_M");
     int min_m = env_m ? std::atoi(env_m) : 1;
