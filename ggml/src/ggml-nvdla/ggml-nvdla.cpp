@@ -35,6 +35,9 @@ struct ggml_backend_nvdla_context {
     freenvdla_ctx_t * ctx = nullptr;
     int               min_m = 1; /* Override via FREENVDLA_MIN_M (e.g. 16 for prefill-only) */
     std::mutex        cache_mtx;
+    std::mutex        use_mtx; /* Held across cache lookup + matmul: a cache
+                               * clear must not invalidate a packed-weight
+                               * pointer while freenvdla_matmul_f16 reads it. */
     std::unordered_map<ggml_nvdla_weight_key, std::vector<uint8_t>, ggml_nvdla_weight_key_hash> packed_weight_cache;
 
     ~ggml_backend_nvdla_context() {
@@ -165,6 +168,7 @@ static const void * get_or_pack_weights_f16(ggml_backend_nvdla_context * nctx,
 }
 
 static enum ggml_status ggml_nvdla_mul_mat(ggml_backend_nvdla_context * nctx, ggml_tensor * dst) {
+    std::lock_guard<std::mutex> use_lock(nctx->use_mtx);
     const ggml_tensor * src0 = dst->src[0]; /* weights: [K, N, 1, 1] */
     const ggml_tensor * src1 = dst->src[1]; /* acts:    [K, M, 1, 1] */
 
