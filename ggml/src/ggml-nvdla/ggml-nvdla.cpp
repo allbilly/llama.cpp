@@ -33,7 +33,6 @@ struct ggml_nvdla_weight_key_hash {
 
 struct ggml_backend_nvdla_context {
     freenvdla_ctx_t * ctx = nullptr;
-    int               min_m = 1; /* Override via FREENVDLA_MIN_M (e.g. 16 for prefill-only) */
     std::mutex        cache_mtx;
     std::mutex        use_mtx; /* Held across cache lookup + matmul: a cache
                                * clear must not invalidate a packed-weight
@@ -422,9 +421,7 @@ ggml_backend_t ggml_backend_nvdla_init(void) {
 
     auto * nctx = new ggml_backend_nvdla_context();
     nctx->ctx = fctx;
-    if (const char * env_m = std::getenv("FREENVDLA_MIN_M")) {
-        nctx->min_m = std::atoi(env_m);
-    }
+    /* FREENVDLA_MIN_M is read directly in supports_op on each call. */
 
     ggml_backend_t backend = new ggml_backend {
         /* .guid    = */ ggml_backend_nvdla_guid(),
