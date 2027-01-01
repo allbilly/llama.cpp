@@ -109,7 +109,7 @@ static const ggml_backend_buffer_i ggml_backend_nvdla_buffer_interface = {
 
 static ggml_backend_buffer_t ggml_backend_nvdla_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     void * data = nullptr;
-    size_t aligned = (size + 63u) & ~63u;
+    size_t aligned = (size + 63u) & ~((size_t)63u);
     if (posix_memalign(&data, 64, aligned ? aligned : 64) != 0 || !data) {
         return nullptr;
     }
